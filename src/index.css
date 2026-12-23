@@ -1,0 +1,264 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@theme {
+  --font-display: "Fraunces", Georgia, serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-paper: #F7F6F2;
+  --color-surface: #FFFFFF;
+  --color-line: #E4E1D9;
+  --color-line-strong: #CEC9BC;
+  --color-ink: #1B1E23;
+  --color-ink-muted: #5C616B;
+  --color-ink-faint: #8A8F99;
+  --color-atlas: #1E3A5F;
+  --color-atlas-hover: #162C49;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--color-paper);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  a,
+  select,
+  input,
+  textarea {
+    font-family: inherit;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-nums {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Leaflet archival restyle */
+.leaflet-container {
+  background: #ECEAE3;
+  font-family: var(--font-sans);
+  z-index: 1;
+}
+
+.leaflet-control-zoom {
+  border: 1px solid #D8D4C9 !important;
+  box-shadow: 0 2px 8px rgba(27, 30, 35, 0.08) !important;
+  border-radius: 6px !important;
+  overflow: hidden;
+}
+
+.leaflet-control-zoom a {
+  background-color: rgba(255, 255, 255, 0.94) !important;
+  color: #1B1E23 !important;
+  border-bottom: 1px solid #E4E1D9 !important;
+  width: 30px !important;
+  height: 30px !important;
+  line-height: 29px !important;
+  font-size: 15px !important;
+}
+
+.leaflet-control-zoom a:hover {
+  background-color: #F7F6F2 !important;
+  color: #1E3A5F !important;
+}
+
+.leaflet-control-attribution {
+  background: rgba(255, 255, 255, 0.82) !important;
+  color: #5C616B !important;
+  font-size: 10px !important;
+  padding: 1px 6px !important;
+}
+
+.chronoatlas-marker {
+  background: transparent;
+  border: none;
+}
+
+.chronoatlas-marker-inner {
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: center center;
+}
+
+.chronoatlas-marker-inner:hover {
+  transform: scale(1.16);
+}
+
+.chronoatlas-marker-selected .chronoatlas-marker-inner {
+  transform: scale(1.24);
+}
+
+.chronoatlas-street-sign-tooltip {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  margin: 0 !important;
+}
+
+.chronoatlas-street-sign-tooltip::before {
+  display: none !important;
+}
+
+.chronoatlas-street-sign {
+  display: inline-block;
+  border-radius: 3px;
+  padding: 2px;
+  box-shadow:
+    0 3px 10px rgba(15, 23, 36, 0.34),
+    0 1px 2px rgba(15, 23, 36, 0.25);
+  max-width: 260px;
+}
+
+.chronoatlas-street-sign--primary {
+  background: linear-gradient(180deg, #1b385a 0%, #11243a 100%);
+  border: 1.5px solid #0c1828;
+}
+
+.chronoatlas-street-sign--secondary {
+  background: linear-gradient(180deg, #fdf8ec 0%, #f1e6cf 100%);
+  border: 1.25px solid #7d5720;
+  box-shadow: 0 2px 7px rgba(27, 30, 35, 0.24);
+  max-width: 220px;
+}
+
+.chronoatlas-street-sign__inner {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  border-radius: 1.5px;
+  padding: 4px 12px 3.5px;
+  text-align: center;
+}
+
+.chronoatlas-street-sign--primary .chronoatlas-street-sign__inner {
+  border: 1px solid rgba(237, 230, 211, 0.85);
+}
+
+.chronoatlas-street-sign--secondary .chronoatlas-street-sign__inner {
+  border: 1px solid rgba(138, 96, 30, 0.55);
+  padding: 2.5px 9px 2px;
+}
+
+.chronoatlas-street-sign__text {
+  font-family: "Barlow Condensed", "DM Sans", sans-serif;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  line-height: 1.05;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 230px;
+}
+
+.chronoatlas-street-sign--primary .chronoatlas-street-sign__text {
+  color: #f8f4ea;
+  font-size: 13.5px;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.45);
+}
+
+.chronoatlas-street-sign--secondary .chronoatlas-street-sign__text {
+  color: #2b2113;
+  font-size: 11.5px;
+  letter-spacing: 0.07em;
+  max-width: 196px;
+}
+
+.chronoatlas-street-sign__sub {
+  font-family: "Barlow Condensed", "DM Sans", sans-serif;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  font-size: 9px;
+  line-height: 1.1;
+  color: rgba(237, 230, 211, 0.86);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+
+.chronoatlas-sign-rivet {
+  position: absolute;
+  width: 3px;
+  height: 3px;
+  border-radius: 999px;
+}
+
+.chronoatlas-street-sign--primary .chronoatlas-sign-rivet {
+  background: radial-gradient(circle at 35% 35%, #f3ecdb, #8b8270);
+  box-shadow: 0 0.5px 1px rgba(0, 0, 0, 0.6);
+}
+
+.chronoatlas-street-sign--secondary .chronoatlas-sign-rivet {
+  width: 2.5px;
+  height: 2.5px;
+  background: radial-gradient(circle at 35% 35%, #c9a15a, #6c4b16);
+}
+
+.chronoatlas-sign-rivet--tl { top: 2.5px; left: 2.5px; }
+.chronoatlas-sign-rivet--tr { top: 2.5px; right: 2.5px; }
+.chronoatlas-sign-rivet--bl { bottom: 2.5px; left: 2.5px; }
+.chronoatlas-sign-rivet--br { bottom: 2.5px; right: 2.5px; }
+
+.chronoatlas-landmark-tooltip {
+  background: rgba(255, 255, 255, 0.94) !important;
+  border: 1px dashed #c8ad78 !important;
+  color: #6b4a16 !important;
+  font-family: var(--font-sans) !important;
+  font-size: 10.5px !important;
+  font-weight: 500 !important;
+  padding: 2px 6px !important;
+  border-radius: 4px !important;
+  box-shadow: 0 2px 6px rgba(27, 30, 35, 0.14) !important;
+  white-space: nowrap !important;
+}
+
+.chronoatlas-landmark-tooltip::before {
+  display: none !important;
+}
+
+.spiral-event-node {
+  cursor: pointer;
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #CFCAC0;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #B5AFA3;
+}

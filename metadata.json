@@ -1,0 +1,6 @@
+{
+  "name": "ChronoAtlas",
+  "description": "Explore ancestors across space and time with an interactive Leaflet map, historical city map overlays, a parallel-track spiral timeline, and Gramps Web API integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
