@@ -35,6 +35,12 @@ export interface TimeRingBand {
   label: string;
 }
 
+export interface EraRowBand {
+  y: number;
+  label: string;
+  hasPeople: boolean;
+}
+
 export interface GraphLayoutResult {
   personPos: Map<string, GraphPoint>;
   unionPos: Map<string, GraphPoint>;
@@ -42,6 +48,7 @@ export interface GraphLayoutResult {
   height: number;
   center?: GraphPoint;
   rings?: TimeRingBand[];
+  rowBands?: EraRowBand[];
 }
 
 export interface RelationshipPathResult {
@@ -155,11 +162,23 @@ export function buildFamilyGraph(people: Person[]): FamilyGraphData {
     }
   }
 
+  // Sort each union's children oldest-first so all layouts inherit chronological birth order
+  for (const u of unionMap.values()) {
+    u.childIds.sort((a, b) => {
+      const pa = peopleById.get(a);
+      const pb = peopleById.get(b);
+      const ya = pa?.birthYear && pa.birthYear > 1000 ? pa.birthYear : 9999;
+      const yb = pb?.birthYear && pb.birthYear > 1000 ? pb.birthYear : 9999;
+      if (ya !== yb) return ya - yb;
+      return (pa?.givenName || '').localeCompare(pb?.givenName || '') || a.localeCompare(b);
+    });
+  }
+
   // Infer relative generations (0 = oldest ancestor in component)
   const generations = new Map<string, number>();
   for (const p of people) generations.set(p.id, 0);
 
-  // Relax parent -> child and align spouses across a few passes
+  // Relax parent -> child depth first (never let spouse links drag a child away from parents)
   const maxPasses = Math.min(20, Math.max(6, people.length));
   for (let pass = 0; pass < maxPasses; pass++) {
     let changed = false;
@@ -174,17 +193,30 @@ export function buildFamilyGraph(people: Person[]): FamilyGraphData {
         }
       }
     }
-    for (const u of unionMap.values()) {
-      const ga = generations.get(u.spouseA) ?? 0;
-      const gb = generations.get(u.spouseB) ?? 0;
-      if (ga !== gb) {
-        const target = Math.max(ga, gb);
-        generations.set(u.spouseA, target);
-        generations.set(u.spouseB, target);
-        changed = true;
-      }
-    }
     if (!changed) break;
+  }
+
+  // Align marrying-in spouses (those with NO visible parents) to their partner's generation
+  // so couples sit together without pulling anyone down away from their own siblings.
+  for (const u of unionMap.values()) {
+    const aHasParents = (peopleById.get(u.spouseA)?.parentIds || []).some((pid) =>
+      peopleById.has(pid)
+    );
+    const bHasParents = (peopleById.get(u.spouseB)?.parentIds || []).some((pid) =>
+      peopleById.has(pid)
+    );
+    const ga = generations.get(u.spouseA) ?? 0;
+    const gb = generations.get(u.spouseB) ?? 0;
+    if (ga === gb) continue;
+    if (!aHasParents && bHasParents) {
+      generations.set(u.spouseA, gb);
+    } else if (!bHasParents && aHasParents) {
+      generations.set(u.spouseB, ga);
+    } else if (!aHasParents && !bHasParents) {
+      const target = Math.max(ga, gb);
+      generations.set(u.spouseA, target);
+      generations.set(u.spouseB, target);
+    }
   }
 
   // Re-normalize each connected component so oldest starts at generation 0
@@ -367,12 +399,51 @@ export function computeGenerationLayout(
   const unionPos = new Map<string, GraphPoint>();
   if (people.length === 0) return {personPos, unionPos, width: 800, height: 500};
 
-  const xStep = compact ? 74 : 118;
-  const yStep = compact ? 92 : 124;
-  const marginX = 90;
+  // Generous spacing so stacked multi-line names, years, and +/- handles stay crisp and readable
+  const xStep = compact ? 106 : 132;
+  const yStep = compact ? 152 : 172;
+  const marginX = 112;
   const marginY = 82;
 
   const visibleIds = new Set(people.map((p) => p.id));
+
+  // Infer plausible birth years so undated relatives (birthYear === 0) align cleanly with their era
+  const inferredYear = new Map<string, number>();
+  for (const p of people) {
+    if (p.birthYear && p.birthYear > 1100 && p.birthYear < 2035) {
+      inferredYear.set(p.id, p.birthYear);
+    }
+  }
+  for (let pass = 0; pass < 6; pass++) {
+    let changed = false;
+    for (const p of people) {
+      if (inferredYear.has(p.id)) continue;
+      const hints: number[] = [];
+      for (const pid of p.parentIds) {
+        if (!visibleIds.has(pid)) continue;
+        const py = inferredYear.get(pid);
+        if (py !== undefined) hints.push(py + 28);
+      }
+      for (const cid of p.childIds) {
+        if (!visibleIds.has(cid)) continue;
+        const cy = inferredYear.get(cid);
+        if (cy !== undefined) hints.push(cy - 28);
+      }
+      for (const sid of p.spouseIds) {
+        if (!visibleIds.has(sid)) continue;
+        const sy = inferredYear.get(sid);
+        if (sy !== undefined) hints.push(sy);
+      }
+      if (hints.length > 0) {
+        inferredYear.set(
+          p.id,
+          Math.round(hints.reduce((a, b) => a + b, 0) / hints.length)
+        );
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
 
   // Group into connected components so families stay grouped horizontally
   const visited = new Set<string>();
@@ -397,73 +468,1491 @@ export function computeGenerationLayout(
   }
   components.sort((a, b) => b.length - a.length);
 
-  let cursorX = marginX;
-  let maxY = marginY + yStep;
+  // Assign strict topological generations inside each connected component:
+  // 1. Every child sits EXACTLY one row below their parents (fixed-point convergence,
+  //    so cousins and siblings ALWAYS share the same horizontal level).
+  // 2. Parentless marrying-in spouses match their partner's generation row.
+  // 3. Cross-generation marriages (where both spouses have visible parents at different depths)
+  //    keep each spouse on their own generation row cleanly.
+  // 4. Across separate disconnected families, align component top rows by real birth year (~28 yrs/gen).
+  const YEARS_PER_GEN = 28;
+  const allInferredYears = people
+    .map((p) => inferredYear.get(p.id))
+    .filter((y): y is number => y !== undefined);
+  const globalMinYear =
+    allInferredYears.length > 0 ? Math.min(...allInferredYears) : null;
+
+  const localRow = new Map<string, number>();
 
   for (const comp of components) {
-    const byGen = new Map<number, Person[]>();
-    const minGen = Math.min(...comp.map((p) => graph.generations.get(p.id) ?? 0));
-    let maxGen = 0;
+    const compIds = new Set(comp.map((p) => p.id));
+    const gen = new Map<string, number>();
+    for (const p of comp) gen.set(p.id, 0);
 
-    for (const p of comp) {
-      const g = (graph.generations.get(p.id) ?? 0) - minGen;
-      if (g > maxGen) maxGen = g;
-      const row = byGen.get(g) || [];
-      row.push(p);
-      byGen.set(g, row);
+    const visParents = (p: Person) => p.parentIds.filter((pid) => compIds.has(pid));
+    const visChildren = (p: Person) => p.childIds.filter((cid) => compIds.has(cid));
+    const visSpouses = (p: Person) => p.spouseIds.filter((sid) => compIds.has(sid));
+
+    // Longest-path depth from visible ancestors (cycle-safe)
+    for (let pass = 0; pass < 32; pass++) {
+      let changed = false;
+      for (const p of comp) {
+        const parents = visParents(p);
+        if (parents.length === 0) continue;
+        const needed = Math.max(...parents.map((pid) => gen.get(pid) ?? 0)) + 1;
+        const cur = gen.get(p.id) ?? 0;
+        if (needed > cur) {
+          gen.set(p.id, needed);
+          changed = true;
+        }
+      }
+      if (!changed) break;
     }
 
-    // Order each row to keep spouses adjacent and sort by surname / birthYear
-    let compMaxRowWidth = 1;
-    for (let g = 0; g <= maxGen; g++) {
-      const row = (byGen.get(g) || []).sort((a, b) => {
-        const sa = normalizeSurname(a);
-        const sb = normalizeSurname(b);
-        if (sa !== sb) return sa.localeCompare(sb);
-        return a.birthYear - b.birthYear;
-      });
-      const placed = new Set<string>();
-      const ordered: Person[] = [];
-      for (const p of row) {
-        if (placed.has(p.id)) continue;
-        ordered.push(p);
-        placed.add(p.id);
-        for (const sid of p.spouseIds) {
-          if (placed.has(sid)) continue;
-          const spouse = row.find((x) => x.id === sid);
-          if (spouse) {
-            ordered.push(spouse);
-            placed.add(spouse.id);
+    // Fixed-point tightening:
+    // - Pull every child directly beneath their parents (row = max(parent) + 1)
+    // - Align parentless marrying-in spouses to their partner's row (without overlapping their kids)
+    // - Pull a childless/shallow parentless couple down so their child matches a deeply-ancestored spouse
+    const canPlaceAt = (p: Person, target: number): boolean => {
+      for (const cid of visChildren(p)) {
+        if (target >= (gen.get(cid) ?? 0)) return false;
+      }
+      return true;
+    };
+
+    for (let pass = 0; pass < 36; pass++) {
+      let changed = false;
+
+      // (a) Keep every child at exact max(parent.gen) + 1
+      for (const p of comp) {
+        const parents = visParents(p);
+        if (parents.length === 0) continue;
+        const needed = Math.max(...parents.map((pid) => gen.get(pid) ?? 0)) + 1;
+        if ((gen.get(p.id) ?? 0) !== needed) {
+          gen.set(p.id, needed);
+          changed = true;
+        }
+      }
+
+      // (b) Align marrying-in spouses (no visible parents) to their partner's row
+      for (const u of graph.unions) {
+        if (!compIds.has(u.spouseA) || !compIds.has(u.spouseB)) continue;
+        const pa = graph.peopleById.get(u.spouseA);
+        const pb = graph.peopleById.get(u.spouseB);
+        if (!pa || !pb) continue;
+        const aHasP = visParents(pa).length > 0;
+        const bHasP = visParents(pb).length > 0;
+        const ga = gen.get(pa.id) ?? 0;
+        const gb = gen.get(pb.id) ?? 0;
+        if (ga === gb) continue;
+
+        if (!aHasP && bHasP && canPlaceAt(pa, gb)) {
+          gen.set(pa.id, gb);
+          changed = true;
+        } else if (!bHasP && aHasP && canPlaceAt(pb, ga)) {
+          gen.set(pb.id, ga);
+          changed = true;
+        } else if (!aHasP && !bHasP) {
+          const target = Math.max(ga, gb);
+          if (canPlaceAt(pa, target) && canPlaceAt(pb, target)) {
+            if (ga !== target) {
+              gen.set(pa.id, target);
+              changed = true;
+            }
+            if (gb !== target) {
+              gen.set(pb.id, target);
+              changed = true;
+            }
           }
         }
       }
-      if (ordered.length > compMaxRowWidth) compMaxRowWidth = ordered.length;
-      const rowWidth = Math.max(0, ordered.length - 1) * xStep;
-      const compWidth = Math.max(0, compMaxRowWidth - 1) * xStep;
-      const startX = cursorX + (compWidth - rowWidth) / 2;
-      const y = marginY + g * yStep;
-      ordered.forEach((person, idx) => {
-        personPos.set(person.id, {x: startX + idx * xStep, y});
-      });
-      if (y > maxY) maxY = y;
+
+      // (c) Shift any parentless root branch down together if one of its children marries someone
+      //     with a deeper ancestor chain, so the child & siblings stay level WITH that spouse
+      //     (and still stay exactly 1 row beneath their parents).
+      for (const p of comp) {
+        if (visParents(p).length > 0) continue;
+        const kids = visChildren(p);
+        if (kids.length === 0) continue;
+        let maxDelta = 0;
+        for (const cid of kids) {
+          const child = graph.peopleById.get(cid);
+          if (!child) continue;
+          const gc = gen.get(cid) ?? 0;
+          for (const sid of visSpouses(child)) {
+            const sp = graph.peopleById.get(sid);
+            if (!sp || visParents(sp).length === 0) continue;
+            const gs = gen.get(sid) ?? 0;
+            if (gs > gc) {
+              const coParents = visParents(child).map((id) => graph.peopleById.get(id)!);
+              if (coParents.every((cp) => visParents(cp).length === 0)) {
+                maxDelta = Math.max(maxDelta, gs - gc);
+              }
+            }
+          }
+        }
+        if (maxDelta > 0) {
+          const blocked = visSpouses(p).some(
+            (sid) => visParents(graph.peopleById.get(sid)!).length > 0
+          );
+          if (blocked) continue;
+          // Gather the parentless couple + their direct children (who don't have other anchored parents)
+          const cluster = new Set<string>([p.id]);
+          for (const sid of visSpouses(p)) {
+            const sp = graph.peopleById.get(sid);
+            if (sp && visParents(sp).length === 0) cluster.add(sp.id);
+          }
+          for (const cid of kids) {
+            const child = graph.peopleById.get(cid);
+            if (!child) continue;
+            const cpIds = visParents(child);
+            if (cpIds.every((id) => cluster.has(id))) {
+              cluster.add(cid);
+              // Include any marrying-in spouse of child that has no parents
+              for (const sid of visSpouses(child)) {
+                const csp = graph.peopleById.get(sid);
+                if (csp && visParents(csp).length === 0) cluster.add(sid);
+              }
+            }
+          }
+          // Only lift if nobody inside cluster has an already-placed descendant that would be inverted
+          let safe = true;
+          for (const id of cluster) {
+            const node = graph.peopleById.get(id)!;
+            const nextG = (gen.get(id) ?? 0) + maxDelta;
+            for (const cid of visChildren(node)) {
+              if (!cluster.has(cid) && nextG >= (gen.get(cid) ?? 0)) {
+                safe = false;
+                break;
+              }
+            }
+            if (!safe) break;
+          }
+          if (safe) {
+            for (const id of cluster) {
+              gen.set(id, (gen.get(id) ?? 0) + maxDelta);
+            }
+            changed = true;
+          }
+        }
+      }
+
+      if (!changed) break;
     }
 
-    // Center rows relative to the final widest row in this component
-    const finalCompWidth = Math.max(0, compMaxRowWidth - 1) * xStep;
-    const compCenter = cursorX + finalCompWidth / 2;
-    for (let g = 0; g <= maxGen; g++) {
-      const row = byGen.get(g) || [];
-      if (row.length === 0) continue;
-      const xs = row.map((p) => personPos.get(p.id)!.x);
-      const mid = (Math.min(...xs) + Math.max(...xs)) / 2;
-      const shift = compCenter - mid;
-      for (const p of row) {
-        const pt = personPos.get(p.id)!;
-        personPos.set(p.id, {x: pt.x + shift, y: pt.y});
+    // Enforce spouses-always-same-level rule (overrides sibling-level equality):
+    // When two spouses sit on different rows (e.g. someone marries a cousin's child),
+    // bring the higher/earlier spouse DOWN to their partner's row and push their
+    // descendants below them. Skip only if one spouse is literally a blood descendant
+    // of the other (cycle guard).
+    const isDescendant = (ancestorId: string, targetId: string): boolean => {
+      const seen = new Set<string>([ancestorId]);
+      const q = [ancestorId];
+      while (q.length > 0) {
+        const cur = q.shift()!;
+        const node = graph.peopleById.get(cur);
+        if (!node) continue;
+        for (const cid of visChildren(node)) {
+          if (cid === targetId) return true;
+          if (!seen.has(cid)) {
+            seen.add(cid);
+            q.push(cid);
+          }
+        }
+      }
+      return false;
+    };
+
+    for (let pass = 0; pass < 40; pass++) {
+      let changed = false;
+
+      // Keep every child strictly below their parents
+      for (const p of comp) {
+        const rp = gen.get(p.id) ?? 0;
+        for (const cid of visChildren(p)) {
+          if ((gen.get(cid) ?? 0) < rp + 1) {
+            gen.set(cid, rp + 1);
+            changed = true;
+          }
+        }
+      }
+
+      // Level every married couple onto the same row
+      for (const u of graph.unions) {
+        if (!compIds.has(u.spouseA) || !compIds.has(u.spouseB)) continue;
+        const pa = graph.peopleById.get(u.spouseA);
+        const pb = graph.peopleById.get(u.spouseB);
+        if (!pa || !pb) continue;
+        const ga = gen.get(pa.id) ?? 0;
+        const gb = gen.get(pb.id) ?? 0;
+        if (ga === gb) continue;
+
+        const aHasP = visParents(pa).length > 0;
+        const bHasP = visParents(pb).length > 0;
+        if (!aHasP && bHasP && canPlaceAt(pa, gb)) {
+          gen.set(pa.id, gb);
+          changed = true;
+        } else if (!bHasP && aHasP && canPlaceAt(pb, ga)) {
+          gen.set(pb.id, ga);
+          changed = true;
+        } else if (ga < gb) {
+          if (!isDescendant(pa.id, pb.id)) {
+            gen.set(pa.id, gb);
+            changed = true;
+          }
+        } else if (!isDescendant(pb.id, pa.id)) {
+          gen.set(pb.id, ga);
+          changed = true;
+        }
+      }
+
+      if (!changed) break;
+    }
+
+    // Final guarantee: strict parent -> child vertical ordering (never invert a parent below a child)
+    for (let pass = 0; pass < 20; pass++) {
+      let changed = false;
+      for (const p of comp) {
+        const rp = gen.get(p.id) ?? 0;
+        for (const cid of visChildren(p)) {
+          if ((gen.get(cid) ?? 0) < rp + 1) {
+            gen.set(cid, rp + 1);
+            changed = true;
+          }
+        }
+      }
+      if (!changed) break;
+    }
+
+    // Normalize this component to start at 0, then offset by earliest real birth year across components
+    const compMinGen = Math.min(...Array.from(gen.values()));
+    const compYears = comp
+      .map((p) => inferredYear.get(p.id))
+      .filter((y): y is number => y !== undefined);
+    const compMinYear = compYears.length > 0 ? Math.min(...compYears) : null;
+    const eraOffset =
+      globalMinYear !== null && compMinYear !== null
+        ? Math.max(0, Math.round((compMinYear - globalMinYear) / YEARS_PER_GEN))
+        : 0;
+
+    for (const p of comp) {
+      localRow.set(p.id, (gen.get(p.id) ?? 0) - compMinGen + eraOffset);
+    }
+  }
+
+  // Normalize globally so the top occupied row starts at 0
+  const minGlobalRow = Math.min(...Array.from(localRow.values()));
+  if (minGlobalRow > 0) {
+    for (const p of people) {
+      localRow.set(p.id, (localRow.get(p.id) ?? 0) - minGlobalRow);
+    }
+  }
+
+  // Exact O(n) weighted isotonic regression (Pool Adjacent Violators)
+  // Minimizes sum_i w_i * (x_i - target_i)^2 subject to x_{i+1} - x_i >= minGap.
+  const projectRowWithSpacing = (
+    targets: number[],
+    weights: number[],
+    minGap: number
+  ): number[] => {
+    const n = targets.length;
+    if (n === 0) return [];
+    const blocks: Array<{start: number; end: number; sumW: number; sumWA: number}> = [];
+    for (let i = 0; i < n; i++) {
+      const w = Math.max(0.01, weights[i]);
+      const a = targets[i] - i * minGap;
+      blocks.push({start: i, end: i, sumW: w, sumWA: w * a});
+      while (blocks.length >= 2) {
+        const prev = blocks[blocks.length - 2];
+        const curr = blocks[blocks.length - 1];
+        if (prev.sumWA / prev.sumW > curr.sumWA / curr.sumW) {
+          prev.end = curr.end;
+          prev.sumW += curr.sumW;
+          prev.sumWA += curr.sumWA;
+          blocks.pop();
+        } else {
+          break;
+        }
+      }
+    }
+    const xs = new Array<number>(n);
+    for (const b of blocks) {
+      const y = b.sumWA / b.sumW;
+      for (let i = b.start; i <= b.end; i++) {
+        xs[i] = y + i * minGap;
+      }
+    }
+    return xs;
+  };
+
+  let cursorX = marginX;
+  let maxRowIdx = 0;
+  const rowYears = new Map<number, number[]>();
+
+  for (const comp of components) {
+    const compIds = new Set(comp.map((p) => p.id));
+    const compById = new Map(comp.map((p) => [p.id, p]));
+
+    const getSortYear = (p: Person): number => {
+      const iy = inferredYear.get(p.id);
+      if (iy !== undefined) return iy;
+      if (p.birthYear && p.birthYear > 1000 && p.birthYear < 2100) {
+        return p.birthYear;
+      }
+      return 9999;
+    };
+
+    const byAge = (a: Person, b: Person): number => {
+      const ya = getSortYear(a);
+      const yb = getSortYear(b);
+      if (ya !== yb) return ya - yb;
+      const ga = (a.givenName || '').toLowerCase();
+      const gb = (b.givenName || '').toLowerCase();
+      if (ga !== gb) return ga.localeCompare(gb);
+      return a.id.localeCompare(b.id);
+    };
+
+    const compUnions = graph.unions.filter(
+      (u) => compIds.has(u.spouseA) && compIds.has(u.spouseB)
+    );
+    const compChildUnionMap = new Map<string, UnionNode[]>();
+    const compParentUnionsMap = new Map<string, UnionNode[]>();
+    for (const u of compUnions) {
+      for (const cid of u.childIds) {
+        if (!compIds.has(cid)) continue;
+        const list = compChildUnionMap.get(cid) || [];
+        list.push(u);
+        compChildUnionMap.set(cid, list);
+      }
+      const la = compParentUnionsMap.get(u.spouseA) || [];
+      la.push(u);
+      compParentUnionsMap.set(u.spouseA, la);
+      const lb = compParentUnionsMap.get(u.spouseB) || [];
+      lb.push(u);
+      compParentUnionsMap.set(u.spouseB, lb);
+    }
+
+    // --- Step 1: Recursive contour-packed family-subtree layout ---
+    // Keeps every family branch (parents + children + grandchildren) tightly together
+    // in its own contiguous horizontal column with NO wide empty gaps and NO interleaved cousins!
+    interface SubtreeLayout {
+      members: Map<string, number>; // id -> local X relative to subtree origin
+      leftContour: Map<number, number>; // row -> min X
+      rightContour: Map<number, number>; // row -> max X
+    }
+
+    const emptySubtree = (): SubtreeLayout => ({
+      members: new Map(),
+      leftContour: new Map(),
+      rightContour: new Map(),
+    });
+
+    const mergeInto = (dst: SubtreeLayout, src: SubtreeLayout, shift: number) => {
+      for (const [id, x] of src.members.entries()) {
+        dst.members.set(id, x + shift);
+      }
+      for (const [r, lx] of src.leftContour.entries()) {
+        const cur = dst.leftContour.get(r);
+        if (cur === undefined || lx + shift < cur) dst.leftContour.set(r, lx + shift);
+      }
+      for (const [r, rx] of src.rightContour.entries()) {
+        const cur = dst.rightContour.get(r);
+        if (cur === undefined || rx + shift > cur) dst.rightContour.set(r, rx + shift);
+      }
+    };
+
+    const addNode = (st: SubtreeLayout, id: string, x: number) => {
+      const r = localRow.get(id) ?? 0;
+      st.members.set(id, x);
+      const curL = st.leftContour.get(r);
+      if (curL === undefined || x < curL) st.leftContour.set(r, x);
+      const curR = st.rightContour.get(r);
+      if (curR === undefined || x > curR) st.rightContour.set(r, x);
+    };
+
+    const packRightOf = (left: SubtreeLayout, right: SubtreeLayout, gap: number): number => {
+      let shift = -Infinity;
+      for (const [r, rx] of right.leftContour.entries()) {
+        const lx = left.rightContour.get(r);
+        if (lx !== undefined) {
+          shift = Math.max(shift, lx + gap - rx);
+        }
+      }
+      if (!Number.isFinite(shift)) {
+        // No shared row yet — align closely next to overall right edge
+        const maxL = Math.max(...Array.from(left.rightContour.values()));
+        const minR = Math.min(...Array.from(right.leftContour.values()));
+        shift = maxL + gap - minR;
+      }
+      return shift;
+    };
+
+    const owned = new Set<string>();
+    const hasVisParents = (p: Person) => p.parentIds.some((pid) => compIds.has(pid));
+
+    const getOwnedChildrenOfGroup = (parentIds: string[]): Person[] => {
+      const pSet = new Set(parentIds);
+      const kids: Person[] = [];
+      const seen = new Set<string>();
+      for (const pid of parentIds) {
+        const p = compById.get(pid);
+        if (!p) continue;
+        for (const cid of p.childIds) {
+          if (!compIds.has(cid) || owned.has(cid) || seen.has(cid)) continue;
+          const child = compById.get(cid)!;
+          // Prefer children whose parent(s) belong to this group (full siblings together)
+          if (child.parentIds.some((x) => pSet.has(x))) {
+            seen.add(cid);
+            kids.push(child);
+          }
+        }
+      }
+      kids.sort(byAge);
+      return kids;
+    };
+
+    const claimMarryingInSpouses = (person: Person): Person[] => {
+      const r = localRow.get(person.id) ?? 0;
+      const res: Person[] = [];
+      for (const sid of person.spouseIds) {
+        if (!compIds.has(sid) || owned.has(sid)) continue;
+        const sp = compById.get(sid);
+        if (!sp) continue;
+        if (hasVisParents(sp)) continue;
+        if ((localRow.get(sid) ?? 0) !== r) continue;
+        res.push(sp);
+      }
+      return res;
+    };
+
+    // Recursively build a compact contour-packed subtree for a family unit starting at `head`
+    const buildUnitSubtree = (head: Person): SubtreeLayout => {
+      if (owned.has(head.id)) return emptySubtree();
+      owned.add(head.id);
+
+      const headRow = localRow.get(head.id) ?? 0;
+      const spouses = claimMarryingInSpouses(head);
+      for (const sp of spouses) owned.add(sp.id);
+
+      // Lay out head's row partners symmetrically if multiple marrying-in spouses: [sp0, head, sp1...]
+      const parentLine: Person[] = [head];
+      if (spouses.length >= 2) {
+        parentLine.unshift(spouses[0]);
+        for (const ex of spouses.slice(1)) parentLine.push(ex);
+      } else if (spouses.length === 1) {
+        parentLine.push(spouses[0]);
+      }
+
+      const parentIds = parentLine.map((p) => p.id);
+      const children = getOwnedChildrenOfGroup(parentIds);
+
+      // Group children into atomic child blocks (shared-spouse siblings stay [S1, P, S2]!)
+      const childSet = new Set(children.map((c) => c.id));
+      const sharedSpouseMap = new Map<string, Person[]>();
+      for (const child of children) {
+        for (const sid of child.spouseIds) {
+          if (!compIds.has(sid) || owned.has(sid) || childSet.has(sid)) continue;
+          const sp = compById.get(sid);
+          if (!sp || hasVisParents(sp)) continue;
+          if ((localRow.get(sid) ?? 0) !== (localRow.get(child.id) ?? 0)) continue;
+          const list = sharedSpouseMap.get(sid) || [];
+          if (!list.some((x) => x.id === child.id)) list.push(child);
+          sharedSpouseMap.set(sid, list);
+        }
+      }
+
+      const childSubtrees: SubtreeLayout[] = [];
+      const handledKids = new Set<string>();
+
+      // If parentLine has 2+ spouses (remarriage), group children by which union they came from
+      // so each marriage's kids sit right beneath that marriage dot!
+      const unionKeyForChild = (child: Person): number => {
+        if (parentLine.length <= 2) return 0;
+        for (let idx = 0; idx < parentLine.length; idx++) {
+          if (parentLine[idx].id === head.id) continue;
+          if (child.parentIds.includes(parentLine[idx].id)) return idx;
+        }
+        return parentLine.length;
+      };
+      const sortedChildren = [...children].sort((a, b) => {
+        const ua = unionKeyForChild(a);
+        const ub = unionKeyForChild(b);
+        if (ua !== ub) return ua - ub;
+        return byAge(a, b);
+      });
+
+      for (const child of sortedChildren) {
+        if (owned.has(child.id) || handledKids.has(child.id)) continue;
+
+        // Check for shared marrying-in spouse between 2+ siblings (sororate / levirate): [S1, P, S2]
+        let matchedSpId: string | null = null;
+        for (const sid of child.spouseIds) {
+          const sibs = sharedSpouseMap.get(sid);
+          if (sibs && sibs.length >= 2 && !owned.has(sid)) {
+            matchedSpId = sid;
+            break;
+          }
+        }
+
+        if (matchedSpId) {
+          const sp = compById.get(matchedSpId)!;
+          const sibs = (sharedSpouseMap.get(matchedSpId) || [])
+            .filter((s) => !owned.has(s.id) && !handledKids.has(s.id))
+            .sort(byAge);
+          if (sibs.length >= 2) {
+            owned.add(sp.id);
+            for (const s of sibs) {
+              owned.add(s.id);
+              handledKids.add(s.id);
+            }
+            const extraLeft = claimMarryingInSpouses(sibs[0]);
+            const extraRight = claimMarryingInSpouses(sibs[sibs.length - 1]);
+            for (const ex of [...extraLeft, ...extraRight]) owned.add(ex.id);
+
+            const line: Person[] = [...extraLeft, sibs[0], sp, ...sibs.slice(1), ...extraRight];
+            const blockSt = emptySubtree();
+            const kidsOfCluster = getOwnedChildrenOfGroup(line.map((x) => x.id));
+            const subKids: SubtreeLayout[] = [];
+            for (const gk of kidsOfCluster) {
+              if (!owned.has(gk.id)) subKids.push(buildUnitSubtree(gk));
+            }
+
+            if (subKids.length > 0) {
+              const packed = emptySubtree();
+              mergeInto(packed, subKids[0], 0);
+              for (let i = 1; i < subKids.length; i++) {
+                const sh = packRightOf(packed, subKids[i], xStep);
+                mergeInto(packed, subKids[i], sh);
+              }
+              const kxs = kidsOfCluster
+                .map((gk) => packed.members.get(gk.id))
+                .filter((v): v is number => v !== undefined);
+              const kCenter =
+                kxs.length > 0 ? (Math.min(...kxs) + Math.max(...kxs)) / 2 : 0;
+              const startX = kCenter - ((line.length - 1) * xStep) / 2;
+              line.forEach((m, idx) => addNode(blockSt, m.id, startX + idx * xStep));
+              mergeInto(blockSt, packed, 0);
+            } else {
+              line.forEach((m, idx) => addNode(blockSt, m.id, idx * xStep));
+            }
+            childSubtrees.push(blockSt);
+            continue;
+          }
+        }
+
+        handledKids.add(child.id);
+        childSubtrees.push(buildUnitSubtree(child));
+      }
+
+      const st = emptySubtree();
+      if (childSubtrees.length === 0) {
+        parentLine.forEach((m, idx) => addNode(st, m.id, idx * xStep));
+        return st;
+      }
+
+      // Pack child subtrees tightly left-to-right using exact row contours
+      const childrenPacked = emptySubtree();
+      mergeInto(childrenPacked, childSubtrees[0], 0);
+      for (let i = 1; i < childSubtrees.length; i++) {
+        const shift = packRightOf(childrenPacked, childSubtrees[i], xStep);
+        mergeInto(childrenPacked, childSubtrees[i], shift);
+      }
+
+      // Center parentLine directly above the midpoint of their OWN children (same row children!)
+      const directChildXs = sortedChildren
+        .map((c) => childrenPacked.members.get(c.id))
+        .filter((v): v is number => v !== undefined);
+      const childMid =
+        directChildXs.length > 0
+          ? (Math.min(...directChildXs) + Math.max(...directChildXs)) / 2
+          : 0;
+      const pStartX = childMid - ((parentLine.length - 1) * xStep) / 2;
+
+      parentLine.forEach((m, idx) => addNode(st, m.id, pStartX + idx * xStep));
+      mergeInto(st, childrenPacked, 0);
+
+      // Avoid edge case where a parent shares a row with a child (never happens in DAG, safe guard)
+      if (parentLine.some((m) => (localRow.get(m.id) ?? 0) !== headRow)) {
+        // already handled safely by addNode contour tracking
+      }
+      return st;
+    };
+
+    // Start from the earliest-row unowned roots (prefer roots with largest descendant count)
+    const rootCandidates = [...comp].filter((p) => !hasVisParents(p)).sort((a, b) => {
+      const ra = localRow.get(a.id) ?? 0;
+      const rb = localRow.get(b.id) ?? 0;
+      if (ra !== rb) return ra - rb;
+      return byAge(a, b);
+    });
+
+    const compSubtree = emptySubtree();
+    let hasFirst = false;
+    const placeRoot = (root: Person) => {
+      if (owned.has(root.id)) return;
+      const st = buildUnitSubtree(root);
+      if (st.members.size === 0) return;
+      if (!hasFirst) {
+        mergeInto(compSubtree, st, 0);
+        hasFirst = true;
+      } else {
+        const sh = packRightOf(compSubtree, st, xStep * 1.15);
+        mergeInto(compSubtree, st, sh);
+      }
+    };
+
+    for (const rc of rootCandidates) placeRoot(rc);
+    // Fallback safety for any cycle-only disconnected nodes
+    for (const p of comp) placeRoot(p);
+
+    // Derive initial rowOrders straight from the contour-packed subtree X coordinates
+    const byRow = new Map<number, Person[]>();
+    for (const p of comp) {
+      const r = localRow.get(p.id) ?? 0;
+      const list = byRow.get(r) || [];
+      list.push(p);
+      byRow.set(r, list);
+      if (r > maxRowIdx) maxRowIdx = r;
+    }
+
+    const activeRowKeys = Array.from(byRow.keys()).sort((a, b) => a - b);
+    const rowOrders = new Map<number, Person[]>();
+    for (const rk of activeRowKeys) {
+      const list = [...byRow.get(rk)!].sort(
+        (a, b) => (compSubtree.members.get(a.id) ?? 0) - (compSubtree.members.get(b.id) ?? 0)
+      );
+      rowOrders.set(rk, list);
+    }
+
+    // --- Step 2: Crossing-minimization + sibling-cohesion polish pass ---
+    // Priority 1: Avoid crossings (adjacent-row edge crossings, multi-row skip edges & spouse jumps)
+    // Priority 2: Keep siblings / family branches together (no cousins wedged between siblings)
+    // Priority 3: Keep lines short (parents directly over children, spouses adjacent)
+    // Priority 4: Oldest-leftmost preserved on every tie!
+    const buildIdxMap = (rk: number): Map<string, number> => {
+      const m = new Map<string, number>();
+      const list = rowOrders.get(rk) || [];
+      list.forEach((p, i) => m.set(p.id, i));
+      return m;
+    };
+
+    const countCrossingsBetween = (upper: Person[], lower: Person[]): number => {
+      if (upper.length <= 1 || lower.length <= 1) return 0;
+      const uPos = new Map<string, number>();
+      const lPos = new Map<string, number>();
+      upper.forEach((p, i) => uPos.set(p.id, i));
+      lower.forEach((p, i) => lPos.set(p.id, i));
+
+      const edges: Array<{u: number; v: number; unionId?: string}> = [];
+      for (const u of compUnions) {
+        const ia = uPos.get(u.spouseA);
+        const ib = uPos.get(u.spouseB);
+        if (ia !== undefined && ib !== undefined) {
+          const mid = (ia + ib) / 2;
+          for (const cid of u.childIds) {
+            const ic = lPos.get(cid);
+            if (ic !== undefined) edges.push({u: mid, v: ic, unionId: u.id});
+          }
+        } else if (ia !== undefined) {
+          for (const cid of u.childIds) {
+            const ic = lPos.get(cid);
+            if (ic !== undefined) edges.push({u: ia, v: ic, unionId: u.id});
+          }
+        } else if (ib !== undefined) {
+          for (const cid of u.childIds) {
+            const ic = lPos.get(cid);
+            if (ic !== undefined) edges.push({u: ib, v: ic, unionId: u.id});
+          }
+        }
+      }
+      for (const child of lower) {
+        const ic = lPos.get(child.id)!;
+        const covered = new Set<string>();
+        for (const u of compChildUnionMap.get(child.id) || []) {
+          covered.add(u.spouseA);
+          covered.add(u.spouseB);
+        }
+        for (const pid of child.parentIds) {
+          if (covered.has(pid)) continue;
+          const ip = uPos.get(pid);
+          if (ip !== undefined) edges.push({u: ip, v: ic});
+        }
+      }
+      // Cross-generation spouse edges
+      for (const u of compUnions) {
+        const ia = uPos.get(u.spouseA);
+        const ib = lPos.get(u.spouseB);
+        if (ia !== undefined && ib !== undefined) edges.push({u: ia, v: ib});
+        const ia2 = lPos.get(u.spouseA);
+        const ib2 = uPos.get(u.spouseB);
+        if (ia2 !== undefined && ib2 !== undefined) edges.push({u: ib2, v: ia2});
+      }
+
+      let crossings = 0;
+      for (let i = 0; i < edges.length; i++) {
+        const e1 = edges[i];
+        for (let j = i + 1; j < edges.length; j++) {
+          const e2 = edges[j];
+          if ((e1.u < e2.u && e1.v > e2.v) || (e1.u > e2.u && e1.v < e2.v)) {
+            crossings++;
+          } else if (
+            e1.u === e2.u &&
+            e1.unionId &&
+            e2.unionId &&
+            e1.unionId !== e2.unionId
+          ) {
+            // Distinct same-row unions sharing the exact same midpoint (nested marriages
+            // like [A, B, B', A']) visually collide/cross and must NEVER score 0.
+            crossings++;
+          }
+        }
+      }
+      return crossings;
+    };
+
+    // Precompute multi-row skip edges (spanning >= 2 rows) so scoreRowLocal catches
+    // diagonal lines cutting through intermediate rows (e.g. uncle -> nephew crossing
+    // a cousin/niece on the middle row) and aligns skip-edge endpoints vertically.
+    type CompSkipEdge = {
+      id: string;
+      rFrom: number;
+      rTo: number;
+      fromIds: string[];
+      toId: string;
+      weight: number;
+      unionId?: string;
+    };
+    const compSkipEdges: CompSkipEdge[] = [];
+    const seenSkipKeys = new Set<string>();
+    const addSkipEdge = (edge: CompSkipEdge) => {
+      if (edge.rTo - edge.rFrom < 2) return;
+      if (seenSkipKeys.has(edge.id)) return;
+      seenSkipKeys.add(edge.id);
+      compSkipEdges.push(edge);
+    };
+    for (const u of compUnions) {
+      const rA = localRow.get(u.spouseA);
+      const rB = localRow.get(u.spouseB);
+      for (const cid of u.childIds) {
+        if (!compIds.has(cid)) continue;
+        const rC = localRow.get(cid);
+        if (rC === undefined) continue;
+        if (rA !== undefined && rB !== undefined && rA === rB && rC - rA >= 2) {
+          addSkipEdge({
+            id: `u:${u.id}:${cid}`,
+            rFrom: rA,
+            rTo: rC,
+            fromIds: [u.spouseA, u.spouseB],
+            toId: cid,
+            weight: 1.5,
+            unionId: u.id,
+          });
+        } else {
+          if (rA !== undefined && rC - rA >= 2) {
+            addSkipEdge({
+              id: `p:${u.spouseA}:${cid}`,
+              rFrom: rA,
+              rTo: rC,
+              fromIds: [u.spouseA],
+              toId: cid,
+              weight: 1.5,
+              unionId: u.id,
+            });
+          }
+          if (rB !== undefined && rC - rB >= 2) {
+            addSkipEdge({
+              id: `p:${u.spouseB}:${cid}`,
+              rFrom: rB,
+              rTo: rC,
+              fromIds: [u.spouseB],
+              toId: cid,
+              weight: 1.5,
+              unionId: u.id,
+            });
+          }
+        }
+      }
+      if (rA !== undefined && rB !== undefined && Math.abs(rA - rB) >= 2) {
+        const loR = Math.min(rA, rB);
+        const hiR = Math.max(rA, rB);
+        addSkipEdge({
+          id: `s:${u.id}`,
+          rFrom: loR,
+          rTo: hiR,
+          fromIds: [rA < rB ? u.spouseA : u.spouseB],
+          toId: rA < rB ? u.spouseB : u.spouseA,
+          weight: 1.8,
+        });
+      }
+    }
+    for (const child of comp) {
+      const rC = localRow.get(child.id);
+      if (rC === undefined) continue;
+      const covered = new Set<string>();
+      for (const u of compChildUnionMap.get(child.id) || []) {
+        covered.add(u.spouseA);
+        covered.add(u.spouseB);
+      }
+      for (const pid of child.parentIds) {
+        if (!compIds.has(pid) || covered.has(pid)) continue;
+        const rP = localRow.get(pid);
+        if (rP !== undefined && rC - rP >= 2) {
+          addSkipEdge({
+            id: `p:${pid}:${child.id}`,
+            rFrom: rP,
+            rTo: rC,
+            fromIds: [pid],
+            toId: child.id,
+            weight: 1.5,
+          });
+        }
       }
     }
 
-    cursorX += finalCompWidth + (compact ? 110 : 150);
+    const collectAdjNormEdges = (
+      upper: Person[],
+      lower: Person[]
+    ): Array<{u: number; v: number; unionId?: string}> => {
+      if (upper.length === 0 || lower.length === 0) return [];
+      const uPos = new Map<string, number>();
+      const lPos = new Map<string, number>();
+      const norm = (idx: number, len: number) => (len > 1 ? idx / (len - 1) : 0.5);
+      upper.forEach((p, i) => uPos.set(p.id, norm(i, upper.length)));
+      lower.forEach((p, i) => lPos.set(p.id, norm(i, lower.length)));
+
+      const edges: Array<{u: number; v: number; unionId?: string}> = [];
+      for (const u of compUnions) {
+        const ia = uPos.get(u.spouseA);
+        const ib = uPos.get(u.spouseB);
+        if (ia !== undefined && ib !== undefined) {
+          const mid = (ia + ib) / 2;
+          for (const cid of u.childIds) {
+            const ic = lPos.get(cid);
+            if (ic !== undefined) edges.push({u: mid, v: ic, unionId: u.id});
+          }
+        } else if (ia !== undefined) {
+          for (const cid of u.childIds) {
+            const ic = lPos.get(cid);
+            if (ic !== undefined) edges.push({u: ia, v: ic, unionId: u.id});
+          }
+        } else if (ib !== undefined) {
+          for (const cid of u.childIds) {
+            const ic = lPos.get(cid);
+            if (ic !== undefined) edges.push({u: ib, v: ic, unionId: u.id});
+          }
+        }
+      }
+      for (const child of lower) {
+        const ic = lPos.get(child.id)!;
+        const covered = new Set<string>();
+        for (const u of compChildUnionMap.get(child.id) || []) {
+          covered.add(u.spouseA);
+          covered.add(u.spouseB);
+        }
+        for (const pid of child.parentIds) {
+          if (covered.has(pid)) continue;
+          const ip = uPos.get(pid);
+          if (ip !== undefined) edges.push({u: ip, v: ic});
+        }
+      }
+      for (const u of compUnions) {
+        const ia = uPos.get(u.spouseA);
+        const ib = lPos.get(u.spouseB);
+        if (ia !== undefined && ib !== undefined) edges.push({u: ia, v: ib});
+        const ia2 = lPos.get(u.spouseA);
+        const ib2 = uPos.get(u.spouseB);
+        if (ia2 !== undefined && ib2 !== undefined) edges.push({u: ib2, v: ia2});
+      }
+      return edges;
+    };
+
+    const scoreRowLocal = (
+      rowKey: number,
+      list: Person[]
+    ): {spouseSplit: number; crossings: number; siblingSplit: number; span: number} => {
+      const idxMap = new Map<string, number>();
+      list.forEach((p, i) => idxMap.set(p.id, i));
+
+      let spouseSplit = 0;
+      let crossings = 0;
+      let span = 0;
+
+      // Same-row spouse jumps:
+      // - Never let an unrelated person or another couple be wedged between spouses
+      //   (e.g. [H, J, M, W] has spouseSplit=2). Co-spouses in remarriages or
+      //   sororate/levirate chains ([M1, P, M2] or [S1, P, S2]) stay spouseSplit=0.
+      const seenPairs = new Set<string>();
+      for (const p of list) {
+        const i = idxMap.get(p.id)!;
+        for (const sid of p.spouseIds) {
+          const j = idxMap.get(sid);
+          if (j === undefined) continue;
+          const k = i < j ? `${i}|${j}` : `${j}|${i}`;
+          if (seenPairs.has(k)) continue;
+          seenPairs.add(k);
+          const lo = Math.min(i, j);
+          const hi = Math.max(i, j);
+          const dist = hi - lo;
+          if (dist > 1) {
+            const pLo = list[lo];
+            const pHi = list[hi];
+            for (let pos = lo + 1; pos < hi; pos++) {
+              const mid = list[pos];
+              const isCoSpouse =
+                mid.spouseIds.includes(pLo.id) || mid.spouseIds.includes(pHi.id);
+              if (!isCoSpouse) spouseSplit += 1;
+            }
+            crossings += dist - 1;
+          }
+          span += (dist - 1) * 2.5;
+        }
+      }
+
+      const upper = rowOrders.get(rowKey - 1);
+      const lower = rowOrders.get(rowKey + 1);
+      if (upper && upper.length > 0) {
+        crossings += countCrossingsBetween(upper, list);
+        const uIdx = buildIdxMap(rowKey - 1);
+        for (const p of list) {
+          const i = idxMap.get(p.id)!;
+          const pNorm = list.length > 1 ? i / (list.length - 1) : 0.5;
+          for (const pid of p.parentIds) {
+            const j = uIdx.get(pid);
+            if (j === undefined) continue;
+            const uNorm = upper.length > 1 ? j / (upper.length - 1) : 0.5;
+            span += Math.abs(pNorm - uNorm);
+          }
+          for (const sid of p.spouseIds) {
+            const j = uIdx.get(sid);
+            if (j === undefined) continue;
+            const uNorm = upper.length > 1 ? j / (upper.length - 1) : 0.5;
+            span += Math.abs(pNorm - uNorm) * 1.4;
+          }
+        }
+      }
+      if (lower && lower.length > 0) {
+        crossings += countCrossingsBetween(list, lower);
+        const lIdx = buildIdxMap(rowKey + 1);
+        for (const p of list) {
+          const i = idxMap.get(p.id)!;
+          const pNorm = list.length > 1 ? i / (list.length - 1) : 0.5;
+          for (const cid of p.childIds) {
+            const j = lIdx.get(cid);
+            if (j === undefined) continue;
+            const lNorm = lower.length > 1 ? j / (lower.length - 1) : 0.5;
+            span += Math.abs(pNorm - lNorm);
+          }
+          for (const sid of p.spouseIds) {
+            const j = lIdx.get(sid);
+            if (j === undefined) continue;
+            const lNorm = lower.length > 1 ? j / (lower.length - 1) : 0.5;
+            span += Math.abs(pNorm - lNorm) * 1.4;
+          }
+        }
+      }
+
+      // Multi-row skip-edge crossings, intermediate node pass-throughs, and alignment span
+      if (compSkipEdges.length > 0) {
+        const normPos = (idx: number, len: number) => (len > 1 ? idx / (len - 1) : 0.5);
+        const getCandRow = (rk: number): Person[] =>
+          rk === rowKey ? list : rowOrders.get(rk) || [];
+        const rowNormMaps = new Map<number, Map<string, number>>();
+        const getNormMap = (rk: number): Map<string, number> => {
+          let m = rowNormMaps.get(rk);
+          if (!m) {
+            m = new Map<string, number>();
+            const rList = getCandRow(rk);
+            rList.forEach((p, i) => m!.set(p.id, normPos(i, rList.length)));
+            rowNormMaps.set(rk, m);
+          }
+          return m;
+        };
+        const getSkipNormX = (s: CompSkipEdge): {xFrom: number; xTo: number} | null => {
+          const fromMap = getNormMap(s.rFrom);
+          const toMap = getNormMap(s.rTo);
+          const toX = toMap.get(s.toId);
+          if (toX === undefined) return null;
+          let sum = 0;
+          let cnt = 0;
+          for (const fid of s.fromIds) {
+            const fx = fromMap.get(fid);
+            if (fx !== undefined) {
+              sum += fx;
+              cnt++;
+            }
+          }
+          if (cnt === 0) return null;
+          return {xFrom: sum / cnt, xTo: toX};
+        };
+
+        const touching = compSkipEdges.filter(
+          (s) => s.rFrom <= rowKey && rowKey <= s.rTo
+        );
+        const resolvedAll = new Map<string, {xFrom: number; xTo: number}>();
+        for (const s of compSkipEdges) {
+          const r = getSkipNormX(s);
+          if (r) resolvedAll.set(s.id, r);
+        }
+
+        const adjEdgeCache = new Map<number, Array<{u: number; v: number; unionId?: string}>>();
+        const getAdjEdges = (r: number) => {
+          let arr = adjEdgeCache.get(r);
+          if (!arr) {
+            arr = collectAdjNormEdges(getCandRow(r), getCandRow(r + 1));
+            adjEdgeCache.set(r, arr);
+          }
+          return arr;
+        };
+
+        for (const s of touching) {
+          const pts = resolvedAll.get(s.id);
+          if (!pts) continue;
+          const totalSpan = s.rTo - s.rFrom;
+          const interp = (r: number) =>
+            pts.xFrom + ((pts.xTo - pts.xFrom) * (r - s.rFrom)) / totalSpan;
+
+          // Pull skip-edge endpoints directly above/below one another
+          if (s.rFrom === rowKey || s.rTo === rowKey) {
+            span += Math.abs(pts.xFrom - pts.xTo) * s.weight;
+          }
+
+          // Penalize cutting straight through an intermediate row's node dot
+          for (let r = s.rFrom + 1; r < s.rTo; r++) {
+            const rList = getCandRow(r);
+            if (rList.length === 0) continue;
+            const xMid = interp(r);
+            const tol = Math.min(0.12, 0.45 / Math.max(1, rList.length - 1));
+            for (let k = 0; k < rList.length; k++) {
+              const midP = rList[k];
+              if (midP.id === s.toId || s.fromIds.includes(midP.id)) continue;
+              const nodeX = normPos(k, rList.length);
+              if (Math.abs(xMid - nodeX) <= tol) {
+                crossings += 1;
+              }
+            }
+          }
+
+          // Penalize crossing adjacent-row edges on every interval spanned by this skip edge
+          for (let r = s.rFrom; r < s.rTo; r++) {
+            const sLo = interp(r);
+            const sHi = interp(r + 1);
+            const adjEdges = getAdjEdges(r);
+            for (const e of adjEdges) {
+              if (
+                (sLo < e.u - 1e-6 && sHi > e.v + 1e-6) ||
+                (sLo > e.u + 1e-6 && sHi < e.v - 1e-6)
+              ) {
+                crossings += 1;
+              }
+            }
+          }
+        }
+
+        // Penalize crossings between pairs of skip edges sharing any interval
+        for (let i = 0; i < touching.length; i++) {
+          const s1 = touching[i];
+          const p1 = resolvedAll.get(s1.id);
+          if (!p1) continue;
+          const span1 = s1.rTo - s1.rFrom;
+          for (const s2 of compSkipEdges) {
+            if (s2.id <= s1.id) continue;
+            const p2 = resolvedAll.get(s2.id);
+            if (!p2) continue;
+            const overlapStart = Math.max(s1.rFrom, s2.rFrom);
+            const overlapEnd = Math.min(s1.rTo, s2.rTo);
+            if (overlapStart >= overlapEnd) continue;
+            const span2 = s2.rTo - s2.rFrom;
+            const x1a = p1.xFrom + ((p1.xTo - p1.xFrom) * (overlapStart - s1.rFrom)) / span1;
+            const x1b = p1.xFrom + ((p1.xTo - p1.xFrom) * (overlapEnd - s1.rFrom)) / span1;
+            const x2a = p2.xFrom + ((p2.xTo - p2.xFrom) * (overlapStart - s2.rFrom)) / span2;
+            const x2b = p2.xFrom + ((p2.xTo - p2.xFrom) * (overlapEnd - s2.rFrom)) / span2;
+            if (
+              (x1a < x2a - 1e-6 && x1b > x2b + 1e-6) ||
+              (x1a > x2a + 1e-6 && x1b < x2b - 1e-6)
+            ) {
+              crossings += 1;
+            }
+          }
+        }
+      }
+
+      // Strong sibling-contiguity score: counts non-siblings wedged between full siblings
+      // (a marrying-in spouse of one of the siblings counts softly — cousins/outsiders count strongly!)
+      let siblingSplit = 0;
+      const parentGroups = new Map<string, Person[]>();
+      for (const p of list) {
+        const vp = p.parentIds.filter((pid) => compIds.has(pid)).sort();
+        if (vp.length === 0) continue;
+        const gk = vp.join('|');
+        const arr = parentGroups.get(gk) || [];
+        arr.push(p);
+        parentGroups.set(gk, arr);
+      }
+      for (const sibs of parentGroups.values()) {
+        if (sibs.length <= 1) continue;
+        const sibIds = new Set(sibs.map((s) => s.id));
+        const idxs = sibs.map((s) => idxMap.get(s.id)!).sort((a, b) => a - b);
+        for (let pos = idxs[0] + 1; pos < idxs[idxs.length - 1]; pos++) {
+          const mid = list[pos];
+          if (sibIds.has(mid.id)) continue;
+          const isSpouseOfSib = mid.spouseIds.some((sid) => sibIds.has(sid));
+          if (!isSpouseOfSib) siblingSplit += 1;
+        }
+      }
+
+      return {spouseSplit, crossings, siblingSplit, span};
+    };
+
+    const isStrictlyBetter = (
+      next: {spouseSplit: number; crossings: number; siblingSplit: number; span: number},
+      cur: {spouseSplit: number; crossings: number; siblingSplit: number; span: number}
+    ): boolean => {
+      if (next.spouseSplit !== cur.spouseSplit) return next.spouseSplit < cur.spouseSplit;
+      if (next.crossings !== cur.crossings) return next.crossings < cur.crossings;
+      if (next.siblingSplit !== cur.siblingSplit) return next.siblingSplit < cur.siblingSplit;
+      return next.span < cur.span - 1e-4;
+    };
+
+    const optimizeRowBySwaps = (rowKey: number) => {
+      const list = rowOrders.get(rowKey);
+      if (!list || list.length <= 1) return;
+      let cur = scoreRowLocal(rowKey, list);
+      if (
+        cur.spouseSplit === 0 &&
+        cur.crossings === 0 &&
+        cur.siblingSplit === 0 &&
+        cur.span < 1e-4
+      ) {
+        return;
+      }
+
+      for (let pass = 0; pass < 5; pass++) {
+        let improved = false;
+        // Adjacent swaps (also handles flipping any couple [A, B] <-> [B, A])
+        for (let i = 0; i < list.length - 1; i++) {
+          const a = list[i];
+          const b = list[i + 1];
+          list[i] = b;
+          list[i + 1] = a;
+          const next = scoreRowLocal(rowKey, list);
+          if (isStrictlyBetter(next, cur)) {
+            cur = next;
+            improved = true;
+          } else {
+            list[i] = a;
+            list[i + 1] = b;
+          }
+        }
+        // Adjacent couple-block swaps: [A1, A2, B1, B2] <-> [B1, B2, A1, A2]
+        // Lets entire couples reorder without ever splitting a marriage apart.
+        if (list.length >= 4) {
+          for (let i = 0; i <= list.length - 4; i++) {
+            const a1 = list[i];
+            const a2 = list[i + 1];
+            const b1 = list[i + 2];
+            const b2 = list[i + 3];
+            if (a1.spouseIds.includes(a2.id) && b1.spouseIds.includes(b2.id)) {
+              list[i] = b1;
+              list[i + 1] = b2;
+              list[i + 2] = a1;
+              list[i + 3] = a2;
+              const next = scoreRowLocal(rowKey, list);
+              if (isStrictlyBetter(next, cur)) {
+                cur = next;
+                improved = true;
+              } else {
+                list[i] = a1;
+                list[i + 1] = a2;
+                list[i + 2] = b1;
+                list[i + 3] = b2;
+              }
+            }
+          }
+        }
+        // Try reversing a shared-spouse 3-tuple [S1, P, S2] <-> [S2, P, S1]
+        if (cur.crossings > 0 && list.length >= 3) {
+          for (let i = 0; i <= list.length - 3; i++) {
+            const a = list[i];
+            const b = list[i + 1];
+            const c = list[i + 2];
+            if (b.spouseIds.includes(a.id) && b.spouseIds.includes(c.id)) {
+              list[i] = c;
+              list[i + 2] = a;
+              const next = scoreRowLocal(rowKey, list);
+              if (isStrictlyBetter(next, cur)) {
+                cur = next;
+                improved = true;
+              } else {
+                list[i] = a;
+                list[i + 2] = c;
+              }
+            }
+          }
+        }
+        // Fast targeted spouse-snap move: even on very wide rows (>48), immediately try
+        // placing any separated spouse directly left or right of their partner.
+        if (cur.spouseSplit > 0 && list.length >= 3) {
+          for (let i = 0; i < list.length; i++) {
+            const p = list[i];
+            for (const sid of p.spouseIds) {
+              const j = list.findIndex((x) => x.id === sid);
+              if (j === -1 || Math.abs(i - j) <= 1) continue;
+              const lo = Math.min(i, j);
+              const hi = Math.max(i, j);
+              let hasOutsider = false;
+              for (let pos = lo + 1; pos < hi; pos++) {
+                const mid = list[pos];
+                if (!mid.spouseIds.includes(p.id) && !mid.spouseIds.includes(sid)) {
+                  hasOutsider = true;
+                  break;
+                }
+              }
+              if (!hasOutsider) continue;
+
+              const tryMove = (fromIdx: number, anchorId: string) => {
+                const node = list[fromIdx];
+                const temp = [...list];
+                temp.splice(fromIdx, 1);
+                const anchorPos = temp.findIndex((x) => x.id === anchorId);
+                if (anchorPos === -1) return false;
+                let bestScore = cur;
+                let bestList: Person[] | null = null;
+                for (const insertAt of [anchorPos, anchorPos + 1]) {
+                  temp.splice(insertAt, 0, node);
+                  const candScore = scoreRowLocal(rowKey, temp);
+                  if (isStrictlyBetter(candScore, bestScore)) {
+                    bestScore = candScore;
+                    bestList = [...temp];
+                  }
+                  temp.splice(insertAt, 1);
+                }
+                if (bestList) {
+                  list.splice(0, list.length, ...bestList);
+                  cur = bestScore;
+                  improved = true;
+                  return true;
+                }
+                return false;
+              };
+
+              if (tryMove(j, p.id) || tryMove(i, sid)) {
+                i = -1;
+                break;
+              }
+            }
+          }
+        }
+        // Try relocating a single node if it eliminates a split or crossing
+        if (
+          (cur.spouseSplit > 0 || cur.crossings > 0 || cur.siblingSplit > 0) &&
+          list.length >= 3 &&
+          list.length <= 48
+        ) {
+          for (let from = 0; from < list.length; from++) {
+            const node = list[from];
+            let bestPos = from;
+            let bestScore = cur;
+            const temp = [...list];
+            temp.splice(from, 1);
+            for (let to = 0; to <= temp.length; to++) {
+              if (to === from) continue;
+              temp.splice(to, 0, node);
+              const candidateScore = scoreRowLocal(rowKey, temp);
+              if (isStrictlyBetter(candidateScore, bestScore)) {
+                bestScore = candidateScore;
+                bestPos = to;
+              }
+              temp.splice(to, 1);
+            }
+            if (bestPos !== from) {
+              list.splice(from, 1);
+              list.splice(bestPos, 0, node);
+              cur = bestScore;
+              improved = true;
+            }
+          }
+        }
+        if (!improved) break;
+      }
+    };
+
+    for (let sweep = 0; sweep < 3; sweep++) {
+      for (const rk of activeRowKeys) optimizeRowBySwaps(rk);
+      for (let i = activeRowKeys.length - 1; i >= 0; i--) optimizeRowBySwaps(activeRowKeys[i]);
+    }
+
+    // --- Step 3: Exact isotonic coordinate relaxation seeded from contour-packed subtrees ---
+    // Keeps children directly beneath their parents, parents dead center over their children,
+    // couples snug together, and siblings closely packed with zero artificial empty gaps!
+    const xPos = new Map<string, number>();
+    for (const rk of activeRowKeys) {
+      const list = rowOrders.get(rk)!;
+      // Start from exact contour X if order matches subtree, while guaranteeing >= xStep spacing
+      const initTargets = list.map((p, i) => compSubtree.members.get(p.id) ?? i * xStep);
+      const initWeights = list.map(() => 1);
+      const solved = projectRowWithSpacing(initTargets, initWeights, xStep);
+      list.forEach((p, idx) => xPos.set(p.id, solved[idx]));
+    }
+
+    // Map each person to their sibling-group key for gentle cohesion pull
+    const sibGroupMembers = new Map<string, string[]>();
+    const personSibKey = new Map<string, string>();
+    for (const p of comp) {
+      const vp = p.parentIds.filter((pid) => compIds.has(pid)).sort();
+      if (vp.length === 0) continue;
+      const gk = vp.join('|');
+      personSibKey.set(p.id, gk);
+      const arr = sibGroupMembers.get(gk) || [];
+      arr.push(p.id);
+      sibGroupMembers.set(gk, arr);
+    }
+
+    const relaxRow = (rk: number, direction: 'down' | 'up' | 'both') => {
+      const list = rowOrders.get(rk);
+      if (!list || list.length === 0) return;
+      const rowIdxMap = new Map<string, number>();
+      list.forEach((p, i) => rowIdxMap.set(p.id, i));
+
+      const targets = new Array<number>(list.length);
+      const weights = new Array<number>(list.length);
+
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i];
+        const curX = xPos.get(p.id) ?? i * xStep;
+        let sumWT = 0;
+        let sumW = 0;
+
+        const addTarget = (t: number, w: number) => {
+          sumWT += t * w;
+          sumW += w;
+        };
+
+        // Light stability anchor
+        addTarget(curX, 0.25);
+
+        // Pull toward parents' union center (so children sit directly beneath their parents)
+        if (direction === 'down' || direction === 'both') {
+          const cUnions = compChildUnionMap.get(p.id) || [];
+          const coveredParents = new Set<string>();
+          for (const u of cUnions) {
+            const xa = xPos.get(u.spouseA);
+            const xb = xPos.get(u.spouseB);
+            if (xa !== undefined && xb !== undefined) {
+              addTarget((xa + xb) / 2, 3.0);
+              coveredParents.add(u.spouseA);
+              coveredParents.add(u.spouseB);
+            }
+          }
+          for (const pid of p.parentIds) {
+            if (!compIds.has(pid) || coveredParents.has(pid)) continue;
+            const xp = xPos.get(pid);
+            if (xp !== undefined) addTarget(xp, 3.0);
+          }
+        }
+
+        // Pull toward children (offset by ±xStep/2 for couples so the marriage dot centers dead above kids)
+        if (direction === 'up' || direction === 'both') {
+          const pUnions = compParentUnionsMap.get(p.id) || [];
+          const coveredKids = new Set<string>();
+          for (const u of pUnions) {
+            const kids = u.childIds.filter((cid) => compIds.has(cid));
+            if (kids.length === 0) continue;
+            const otherId = u.spouseA === p.id ? u.spouseB : u.spouseA;
+            const otherIdx = rowIdxMap.get(otherId);
+            const avgKidX =
+              kids.reduce((acc, cid) => acc + (xPos.get(cid) ?? 0), 0) / kids.length;
+            if (otherIdx !== undefined) {
+              const offset = i < otherIdx ? -xStep / 2 : xStep / 2;
+              addTarget(avgKidX + offset, 2.8);
+            } else {
+              addTarget(avgKidX, 2.8);
+            }
+            for (const cid of kids) coveredKids.add(cid);
+          }
+          const singleKids = p.childIds.filter(
+            (cid) => compIds.has(cid) && !coveredKids.has(cid)
+          );
+          if (singleKids.length > 0) {
+            const avgSingleKidX =
+              singleKids.reduce((acc, cid) => acc + (xPos.get(cid) ?? 0), 0) /
+              singleKids.length;
+            addTarget(avgSingleKidX, 2.8);
+          }
+        }
+
+        // Pull strongly toward same-row spouse(s) so married couples always sit snugly beside each other
+        for (const sid of p.spouseIds) {
+          if (!compIds.has(sid)) continue;
+          const sx = xPos.get(sid);
+          if (sx === undefined) continue;
+          const sj = rowIdxMap.get(sid);
+          if (sj !== undefined && (localRow.get(sid) ?? 0) === rk) {
+            const slotOffset = i < sj ? -xStep : xStep;
+            addTarget(sx + slotOffset, 5.5);
+          } else {
+            addTarget(sx, 2.0);
+          }
+        }
+
+        // Gentle sibling cohesion pull so brothers & sisters never drift apart over empty white space
+        const gk = personSibKey.get(p.id);
+        if (gk) {
+          const sibIds = sibGroupMembers.get(gk) || [];
+          if (sibIds.length > 1) {
+            const sibXs = sibIds
+              .filter((sid) => sid !== p.id && rowIdxMap.has(sid))
+              .map((sid) => xPos.get(sid)!);
+            if (sibXs.length > 0) {
+              const sibCenter = sibXs.reduce((a, b) => a + b, 0) / sibXs.length;
+              addTarget(sibCenter, 0.45);
+            }
+          }
+        }
+
+        targets[i] = sumW > 0 ? sumWT / sumW : curX;
+        weights[i] = sumW;
+      }
+
+      const solved = projectRowWithSpacing(targets, weights, xStep);
+      list.forEach((p, i) => xPos.set(p.id, solved[i]));
+    };
+
+    for (let iter = 0; iter < 10; iter++) {
+      for (let i = activeRowKeys.length - 1; i >= 0; i--) relaxRow(activeRowKeys[i], 'up');
+      for (const rk of activeRowKeys) relaxRow(rk, 'down');
+    }
+    for (let iter = 0; iter < 6; iter++) {
+      for (const rk of activeRowKeys) relaxRow(rk, 'both');
+      for (let i = activeRowKeys.length - 1; i >= 0; i--) relaxRow(activeRowKeys[i], 'both');
+    }
+
+    let compMinX = Infinity;
+    let compMaxX = -Infinity;
+    for (const p of comp) {
+      const px = xPos.get(p.id) ?? 0;
+      if (px < compMinX) compMinX = px;
+      if (px > compMaxX) compMaxX = px;
+    }
+    const shiftX = cursorX - (Number.isFinite(compMinX) ? compMinX : 0);
+
+    for (const rk of activeRowKeys) {
+      const list = rowOrders.get(rk)!;
+      const y = marginY + rk * yStep;
+      const yrs = rowYears.get(rk) || [];
+      for (const person of list) {
+        const px = (xPos.get(person.id) ?? 0) + shiftX;
+        personPos.set(person.id, {x: px, y});
+        const iy = inferredYear.get(person.id);
+        if (iy !== undefined) yrs.push(iy);
+      }
+      rowYears.set(rk, yrs);
+    }
+
+    const finalCompWidth =
+      Number.isFinite(compMaxX) && Number.isFinite(compMinX)
+        ? Math.max(0, compMaxX - compMinX)
+        : 0;
+    cursorX += finalCompWidth + (compact ? 116 : 156);
   }
 
   for (const u of graph.unions) {
@@ -476,11 +1965,34 @@ export function computeGenerationLayout(
     });
   }
 
+  // Build subtle horizontal era guide bands for each row
+  const rowBands: EraRowBand[] = [];
+  for (let r = 0; r <= maxRowIdx; r++) {
+    const ys = (rowYears.get(r) || []).sort((a, b) => a - b);
+    const hasPeople = ys.length > 0;
+    let label = '';
+    if (hasPeople) {
+      const y0 = Math.round(ys[0] / 5) * 5;
+      const y1 = Math.round(ys[ys.length - 1] / 5) * 5;
+      label = y0 === y1 ? `c. ${y0}` : `c. ${y0}–${y1}`;
+    } else if (globalMinYear !== null) {
+      label = `c. ${Math.round((globalMinYear + (r + minGlobalRow) * YEARS_PER_GEN) / 5) * 5}`;
+    }
+    rowBands.push({
+      y: marginY + r * yStep,
+      label,
+      hasPeople,
+    });
+  }
+
+  const maxY = marginY + maxRowIdx * yStep;
+
   return {
     personPos,
     unionPos,
-    width: Math.max(800, cursorX + marginX - 60),
-    height: Math.max(520, maxY + marginY),
+    width: Math.max(820, cursorX + marginX - 52),
+    height: Math.max(540, maxY + marginY + 92),
+    rowBands,
   };
 }
 
@@ -515,7 +2027,7 @@ export function computeForceLayout(
 
   const visibleIds = new Set(people.map((p) => p.id));
 
-  // 1. Infer plausible birth years (smooth over Gramps missing-date fallbacks using relatives)
+  // 1. Infer plausible birth years for undated relatives (birthYear === 0)
   const inferredYear = new Map<string, number>();
   for (const p of people) {
     if (p.birthYear && p.birthYear > 1100 && p.birthYear < 2035) {
@@ -524,27 +2036,23 @@ export function computeForceLayout(
   }
   for (let pass = 0; pass < 4; pass++) {
     for (const p of people) {
-      const cur = inferredYear.get(p.id);
-      const needsSmooth = !cur || (cur === 1850 && p.parentIds.length + p.childIds.length > 0);
-      if (!needsSmooth) continue;
+      if (inferredYear.has(p.id)) continue;
       const hints: number[] = [];
       for (const pid of p.parentIds) {
         const py = inferredYear.get(pid);
-        if (py && py !== 1850) hints.push(py + 28);
+        if (py !== undefined) hints.push(py + 28);
       }
       for (const cid of p.childIds) {
         const cy = inferredYear.get(cid);
-        if (cy && cy !== 1850) hints.push(cy - 28);
+        if (cy !== undefined) hints.push(cy - 28);
       }
       for (const sid of p.spouseIds) {
         const sy = inferredYear.get(sid);
-        if (sy && sy !== 1850) hints.push(sy);
+        if (sy !== undefined) hints.push(sy);
       }
       if (hints.length > 0) {
         const avg = Math.round(hints.reduce((a, b) => a + b, 0) / hints.length);
         inferredYear.set(p.id, avg);
-      } else if (!cur) {
-        inferredYear.set(p.id, 1850);
       }
     }
   }

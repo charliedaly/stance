@@ -1,5 +1,5 @@
 import {useEffect, useMemo, useState} from 'react';
-import {AlertTriangle, Check, Lock, RotateCcw, X} from 'lucide-react';
+import {AlertTriangle, BookOpen, Check, Lock, RotateCcw, X} from 'lucide-react';
 import type {
   GrampsNote,
   GrampsSession,
@@ -8,7 +8,7 @@ import type {
   UserRole,
 } from '../types/genealogy';
 import {fetchNoteByHandle} from '../services/grampsClient';
-import {PERSON_PALETTE} from '../utils/eventIcons';
+import {formatLifeYears, hasKnownYear, PERSON_PALETTE} from '../utils/eventIcons';
 import {NotesEditor, type DraftNoteItem} from './NotesEditor';
 import {GrampsMediaImage} from './GrampsMediaImage';
 
@@ -22,6 +22,8 @@ interface PersonModalProps {
   grampsSession?: GrampsSession | null;
   onInspectMedia?: (mediaId: string) => void;
   onMissingNotesLoaded?: (notes: GrampsNote[]) => void;
+  hasDossier?: boolean;
+  onOpenDossier?: () => void;
   onClose: () => void;
   onSave: (updated: Person, draftNotes: DraftNoteItem[]) => void;
 }
@@ -36,6 +38,8 @@ export function PersonModal({
   grampsSession = null,
   onInspectMedia,
   onMissingNotesLoaded,
+  hasDossier = false,
+  onOpenDossier,
   onClose,
   onSave,
 }: PersonModalProps) {
@@ -44,7 +48,9 @@ export function PersonModal({
   const [givenName, setGivenName] = useState(person.givenName);
   const [surname, setSurname] = useState(person.surname);
   const [branch, setBranch] = useState(person.branch || '');
-  const [birthYear, setBirthYear] = useState(String(person.birthYear));
+  const [birthYear, setBirthYear] = useState(
+    hasKnownYear(person.birthYear) ? String(person.birthYear) : ''
+  );
   const [deathYear, setDeathYear] = useState(
     person.deathYear !== undefined ? String(person.deathYear) : ''
   );
@@ -175,7 +181,11 @@ export function PersonModal({
       surname: cleanSurname,
       fullName: `${cleanGiven} ${cleanSurname}`.trim(),
       branch: branch.trim() || undefined,
-      birthYear: Number.isNaN(parsedBirth) ? person.birthYear : parsedBirth,
+      birthYear: birthYear.trim()
+        ? Number.isNaN(parsedBirth)
+          ? person.birthYear
+          : parsedBirth
+        : 0,
       deathYear:
         parsedDeath !== undefined && !Number.isNaN(parsedDeath)
           ? parsedDeath
@@ -264,7 +274,11 @@ export function PersonModal({
             <div className="min-w-0">
               <div className="text-[11px] font-mono-nums text-[#5C616B]">
                 {person.grampsId ? `${person.grampsId} · ` : ''}
-                {person.birthYear}–{person.deathYear ?? '…'} · {eventCount}{' '}
+                {formatLifeYears(person.birthYear, person.deathYear, {
+                  unknownDeath: '…',
+                  unknownBoth: 'Dates unknown',
+                })}{' '}
+                · {eventCount}{' '}
                 {eventCount === 1 ? 'event' : 'events'}
               </div>
               <h2 className="font-display text-xl font-semibold text-[#1B1E23] truncate leading-snug">
@@ -272,14 +286,34 @@ export function PersonModal({
               </h2>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1 text-[#5C616B] hover:text-[#1B1E23] cursor-pointer"
-            aria-label="Close person dialog"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenDossier && (
+              <button
+                type="button"
+                onClick={onOpenDossier}
+                className={`h-7 px-2.5 rounded-md border text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                  hasDossier
+                    ? 'bg-[#FAF4E8] border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                    : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#FAF9F5]'
+                }`}
+                title="Open person dossier"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Dossier</span>
+                {hasDossier && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57]" aria-hidden="true" />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1 text-[#5C616B] hover:text-[#1B1E23] cursor-pointer"
+              aria-label="Close person dialog"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Body */}
@@ -345,7 +379,7 @@ export function PersonModal({
                     type="number"
                     value={birthYear}
                     onChange={(e) => setBirthYear(e.target.value)}
-                    required
+                    placeholder="Unknown"
                     className="w-full h-9 px-3 font-mono-nums border border-[#D8D4C9] rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]"
                   />
                 </div>

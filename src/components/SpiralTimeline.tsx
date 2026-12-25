@@ -1,5 +1,6 @@
 import {useMemo, useState} from 'react';
 import {
+  BookOpen,
   Maximize2,
   Minimize2,
   Minus,
@@ -8,6 +9,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import type {
+  DossierTarget,
   HistoricalMilestone,
   LifeEvent,
   Person,
@@ -17,6 +19,8 @@ import type {
 import {
   EVENT_TYPE_META,
   formatEventDate,
+  formatLifeYears,
+  hasKnownYear,
   parseDateToDecimalYear,
 } from '../utils/eventIcons';
 
@@ -35,6 +39,8 @@ interface SpiralTimelineProps {
   onToggleTrackPerson: (personId: string) => void;
   onSetAnchor: (personId: string) => void;
   onAddNewEvent?: () => void;
+  dossierKeys?: Set<string>;
+  onOpenDossier?: (target: DossierTarget) => void;
 }
 
 interface SpiralPoint {
@@ -59,6 +65,8 @@ export function SpiralTimeline({
   onToggleTrackPerson,
   onSetAnchor,
   onAddNewEvent,
+  dossierKeys,
+  onOpenDossier,
 }: SpiralTimelineProps) {
   const [zoom, setZoom] = useState(1);
   const [showHistorical, setShowHistorical] = useState(true);
@@ -74,8 +82,10 @@ export function SpiralTimeline({
   const personMap = useMemo(() => new Map(people.map((p) => [p.id, p])), [people]);
 
   // Anchor lifespan defines the canonical spiral time window
-  const startYear = anchorPerson?.birthYear ?? 1848;
-  const endYear = anchorPerson?.deathYear ?? Math.max(startYear + 60, 1924);
+  const startYear = hasKnownYear(anchorPerson?.birthYear) ? anchorPerson.birthYear : 1848;
+  const endYear = hasKnownYear(anchorPerson?.deathYear)
+    ? anchorPerson.deathYear
+    : Math.max(startYear + 60, 1924);
   const spanYears = Math.max(20, endYear - startYear);
 
   // Number of spiral revolutions tuned for clear separation between parallel tracks
@@ -153,8 +163,8 @@ export function SpiralTimeline({
     }> = [];
 
     const makeTrack = (person: Person, laneIndex: number) => {
-      const pStart = person.birthYear;
-      const pEnd = person.deathYear ?? 1978;
+      const pStart = hasKnownYear(person.birthYear) ? person.birthYear : startYear;
+      const pEnd = hasKnownYear(person.deathYear) ? person.deathYear : 1978;
       const laneOffset = laneIndex * LANE_STEP;
       const truncatedStart = pStart < startYear;
       const truncatedEnd = pEnd > endYear;
@@ -266,7 +276,10 @@ export function SpiralTimeline({
             {anchorPerson.fullName}
           </span>
           <span className="font-mono-nums text-xs text-[#5C616B] shrink-0">
-            {anchorPerson.birthYear}–{anchorPerson.deathYear ?? 'living'}
+            {formatLifeYears(anchorPerson.birthYear, anchorPerson.deathYear, {
+              unknownDeath: 'living',
+              unknownBoth: 'Dates unknown',
+            })}
           </span>
         </div>
 
@@ -651,7 +664,9 @@ export function SpiralTimeline({
                         fontWeight: 500,
                       }}
                     >
-                      ← {track.person.birthYear}
+                      {hasKnownYear(track.person.birthYear)
+                        ? `← ${track.person.birthYear}`
+                        : '←'}
                     </text>
                   </g>
                 )}
@@ -733,6 +748,16 @@ export function SpiralTimeline({
                       fillOpacity={0.18}
                     />
                   )}
+                  {!isSelected && dossierKeys?.has(`event:${ev.id}`) && (
+                    <circle
+                      cx={pt.x}
+                      cy={pt.y}
+                      r={nodeR + 3}
+                      fill="none"
+                      stroke="#B08D57"
+                      strokeWidth={1.6}
+                    />
+                  )}
                   <circle
                     cx={pt.x}
                     cy={pt.y}
@@ -800,15 +825,31 @@ export function SpiralTimeline({
           ))}
         </div>
 
-        <div className="flex items-center gap-3 text-[11px] text-[#5C616B] shrink-0">
+        <div className="flex items-center gap-2 text-[11px] text-[#5C616B] shrink-0">
           {selectedEvent ? (
-            <button
-              type="button"
-              onClick={() => onInspectEvent(selectedEvent.id)}
-              className="text-[#1E3A5F] font-medium hover:underline truncate max-w-[220px] cursor-pointer"
-            >
-              {formatEventDate(selectedEvent.startDate)} · {selectedEvent.title}
-            </button>
+            <>
+              {onOpenDossier && (
+                <button
+                  type="button"
+                  onClick={() => onOpenDossier({kind: 'event', id: selectedEvent.id})}
+                  className={`px-2 py-0.5 rounded border inline-flex items-center gap-1 font-medium cursor-pointer ${
+                    dossierKeys?.has(`event:${selectedEvent.id}`)
+                      ? 'bg-[#FAF4E8] border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                      : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:text-[#7A5416]'
+                  }`}
+                >
+                  <BookOpen className="w-3 h-3 text-[#B08D57]" />
+                  <span>Dossier</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onInspectEvent(selectedEvent.id)}
+                className="text-[#1E3A5F] font-medium hover:underline truncate max-w-[220px] cursor-pointer"
+              >
+                {formatEventDate(selectedEvent.startDate)} · {selectedEvent.title}
+              </button>
+            </>
           ) : (
             <span>Click to locate · Double-click to inspect</span>
           )}

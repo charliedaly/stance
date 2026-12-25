@@ -1,5 +1,5 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
-import {AlertTriangle, Lock, Search, Trash2, X} from 'lucide-react';
+import {AlertTriangle, BookOpen, Lock, Search, Trash2, X} from 'lucide-react';
 import type {
   EventType,
   GrampsNote,
@@ -14,6 +14,8 @@ import {
   EVENT_TYPE_LIST,
   EVENT_TYPE_META,
   formatEventDate,
+  formatLifeYears,
+  hasKnownYear,
 } from '../utils/eventIcons';
 import {GrampsMediaImage} from './GrampsMediaImage';
 import {NotesEditor, type DraftNoteItem} from './NotesEditor';
@@ -35,6 +37,8 @@ interface EventModalProps {
   onAddPersonToMap: (personId: string) => void;
   onInspectMedia?: (mediaId: string) => void;
   onMissingNotesLoaded?: (notes: GrampsNote[]) => void;
+  hasDossier?: boolean;
+  onOpenDossier?: () => void;
   activePersonIds: string[];
 }
 
@@ -55,6 +59,8 @@ export function EventModal({
   onAddPersonToMap,
   onInspectMedia,
   onMissingNotesLoaded,
+  hasDossier = false,
+  onOpenDossier,
   activePersonIds,
 }: EventModalProps) {
   const canEdit = role === 'editor';
@@ -137,7 +143,7 @@ export function EventModal({
           (p) =>
             p.fullName.toLowerCase().includes(q) ||
             (p.grampsId || '').toLowerCase().includes(q) ||
-            String(p.birthYear).includes(q)
+            (hasKnownYear(p.birthYear) && String(p.birthYear).includes(q))
         )
       : available;
     return {items: matches.slice(0, 25), total: matches.length};
@@ -455,14 +461,34 @@ export function EventModal({
               {isNew ? 'Add Life Event' : event?.title}
             </h2>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1 text-[#5C616B] hover:text-[#1B1E23] cursor-pointer"
-            aria-label="Close modal"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {!isNew && event && onOpenDossier && (
+              <button
+                type="button"
+                onClick={onOpenDossier}
+                className={`h-7 px-2.5 rounded-md border text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                  hasDossier
+                    ? 'bg-[#FAF4E8] border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                    : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#FAF9F5]'
+                }`}
+                title="Open event dossier"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Dossier</span>
+                {hasDossier && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57]" aria-hidden="true" />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1 text-[#5C616B] hover:text-[#1B1E23] cursor-pointer"
+              aria-label="Close modal"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {!canEdit && !isNew && event ? (
@@ -540,7 +566,7 @@ export function EventModal({
                         />
                         <span className="text-[#1B1E23] font-medium">{p.fullName}</span>
                         <span className="font-mono-nums text-xs text-[#8A8F99]">
-                          {p.birthYear}–{p.deathYear ?? '…'}
+                          {formatLifeYears(p.birthYear, p.deathYear, {unknownDeath: '…'})}
                         </span>
                       </div>
                       {!onMap && (
@@ -818,7 +844,7 @@ export function EventModal({
                       />
                       <span>{p.fullName}</span>
                       <span className="font-mono-nums text-[10px] text-[#5C616B]">
-                        {p.birthYear}
+                        {hasKnownYear(p.birthYear) ? p.birthYear : ''}
                       </span>
                       <button
                         type="button"
@@ -883,7 +909,7 @@ export function EventModal({
                               </span>
                             </span>
                             <span className="font-mono-nums text-[10px] text-[#8A8F99] shrink-0">
-                              {p.birthYear}–{p.deathYear ?? '…'}
+                              {formatLifeYears(p.birthYear, p.deathYear, {unknownDeath: '…'})}
                             </span>
                           </button>
                         ))}

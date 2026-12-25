@@ -1,6 +1,7 @@
 import {useMemo, useRef, useState} from 'react';
 import {BookOpen, Crop, Download, ImagePlus, Lock, MapPin, Plus, Search, Trash2} from 'lucide-react';
 import type {
+  DossierTarget,
   GenealogyDataset,
   GrampsSession,
   HistoricMapLayer,
@@ -11,7 +12,7 @@ import type {
   Story,
   UserRole,
 } from '../types/genealogy';
-import {EVENT_TYPE_META, formatEventDate} from '../utils/eventIcons';
+import {EVENT_TYPE_META, formatEventDate, formatLifeYears} from '../utils/eventIcons';
 import {downloadJsonFile} from '../services/grampsClient';
 import {GrampsMediaImage} from './GrampsMediaImage';
 import {WikipediaHistoryImporter} from './WikipediaHistoryImporter';
@@ -42,6 +43,8 @@ interface ArchiveViewProps {
   onAddLocalMedia: (file: File) => void;
   onOpenConnect: () => void;
   onAddNewEvent: () => void;
+  dossierKeys?: Set<string>;
+  onOpenDossier?: (target: DossierTarget) => void;
 }
 
 type LedgerSection = 'people' | 'events' | 'places' | 'media' | 'maps' | 'history';
@@ -74,6 +77,8 @@ export function ArchiveView({
   onAddLocalMedia,
   onOpenConnect,
   onAddNewEvent,
+  dossierKeys,
+  onOpenDossier,
 }: ArchiveViewProps) {
   const [section, setSection] = useState<LedgerSection>('people');
   const [mediaFilter, setMediaFilter] = useState<MediaFilter>('all');
@@ -391,56 +396,88 @@ export function ArchiveView({
                   if (st.stories > 0)
                     parts.push(`${st.stories} ${st.stories === 1 ? 'story' : 'stories'}`);
 
+                  const hasDossier = dossierKeys?.has(`media:${m.id}`) ?? false;
                   return (
-                    <button
+                    <div
                       key={m.id}
-                      type="button"
-                      onClick={() => onInspectMedia(m.id)}
-                      className="group bg-white border border-[#E4E1D9] hover:border-[#1E3A5F]/60 rounded-lg overflow-hidden text-left transition-all shadow-xs hover:shadow-md flex flex-col cursor-pointer"
+                      className={`group bg-white border rounded-lg overflow-hidden text-left transition-all shadow-xs hover:shadow-md flex flex-col ${
+                        hasDossier
+                          ? 'border-[#D4B982] hover:border-[#B08D57]'
+                          : 'border-[#E4E1D9] hover:border-[#1E3A5F]/60'
+                      }`}
                     >
-                      <div className="relative h-40 w-full bg-[#F2F0EA] overflow-hidden border-b border-[#EFECE5]">
-                        <GrampsMediaImage
-                          media={m}
-                          session={grampsSession}
-                          className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
-                        />
-                        {(m.private || m.rect) && (
-                          <div className="absolute top-2 right-2 flex items-center gap-1">
-                            {m.rect && (
-                              <span
-                                className="p-1 rounded bg-[#1B1E23]/75 text-white"
-                                title="Has saved crop rectangle"
-                              >
-                                <Crop className="w-3 h-3" />
-                              </span>
-                            )}
-                            {m.private && (
-                              <span
-                                className="p-1 rounded bg-[#8A601E]/90 text-white"
-                                title="Private media item"
-                              >
-                                <Lock className="w-3 h-3" />
-                              </span>
-                            )}
+                      <button
+                        type="button"
+                        onClick={() => onInspectMedia(m.id)}
+                        className="text-left flex-1 flex flex-col cursor-pointer"
+                      >
+                        <div className="relative h-40 w-full bg-[#F2F0EA] overflow-hidden border-b border-[#EFECE5]">
+                          <GrampsMediaImage
+                            media={m}
+                            session={grampsSession}
+                            className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
+                          />
+                          {(m.private || m.rect) && (
+                            <div className="absolute top-2 right-2 flex items-center gap-1">
+                              {m.rect && (
+                                <span
+                                  className="p-1 rounded bg-[#1B1E23]/75 text-white"
+                                  title="Has saved crop rectangle"
+                                >
+                                  <Crop className="w-3 h-3" />
+                                </span>
+                              )}
+                              {m.private && (
+                                <span
+                                  className="p-1 rounded bg-[#8A601E]/90 text-white"
+                                  title="Private media item"
+                                >
+                                  <Lock className="w-3 h-3" />
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        <div className="p-3 space-y-1 flex-1 flex flex-col justify-between">
+                          <div>
+                            <div className="text-xs font-medium text-[#1B1E23] line-clamp-2 leading-snug flex items-start gap-1.5">
+                              {hasDossier && (
+                                <span
+                                  className="w-1.5 h-1.5 rounded-full bg-[#B08D57] mt-1.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span className="line-clamp-2">{m.title}</span>
+                            </div>
+                            <div className="text-[11px] text-[#8A8F99] font-mono-nums mt-0.5 flex items-center gap-1.5">
+                              {m.date && <span>{m.date}</span>}
+                              {m.date && m.grampsId && <span>·</span>}
+                              {m.grampsId && <span>{m.grampsId}</span>}
+                            </div>
                           </div>
+                        </div>
+                      </button>
+                      <div className="px-3 pb-2.5 pt-1 flex items-center justify-between gap-2 text-[11px] text-[#5C616B]">
+                        <span className="truncate">
+                          {parts.length > 0 ? parts.join(' · ') : 'Unlinked'}
+                        </span>
+                        {onOpenDossier && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenDossier({kind: 'media', id: m.id})}
+                            className={`h-6 px-2 rounded border text-[10px] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0 ${
+                              hasDossier
+                                ? 'bg-[#FAF4E8] border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                                : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#FAF9F5]'
+                            }`}
+                            title="Open media dossier"
+                          >
+                            <BookOpen className="w-3 h-3" />
+                            <span>Dossier</span>
+                          </button>
                         )}
                       </div>
-                      <div className="p-3 space-y-1 flex-1 flex flex-col justify-between">
-                        <div>
-                          <div className="text-xs font-medium text-[#1B1E23] line-clamp-2 leading-snug">
-                            {m.title}
-                          </div>
-                          <div className="text-[11px] text-[#8A8F99] font-mono-nums mt-0.5 flex items-center gap-1.5">
-                            {m.date && <span>{m.date}</span>}
-                            {m.date && m.grampsId && <span>·</span>}
-                            {m.grampsId && <span>{m.grampsId}</span>}
-                          </div>
-                        </div>
-                        <div className="text-[11px] text-[#5C616B] pt-1">
-                          {parts.length > 0 ? parts.join(' · ') : 'Unlinked'}
-                        </div>
-                      </div>
-                    </button>
+                    </div>
                   );
                 })}
               </div>
@@ -478,14 +515,20 @@ export function ArchiveView({
                               className="w-2.5 h-2.5 rounded-full shrink-0"
                               style={{backgroundColor: p.color}}
                             />
-                            {p.fullName}
+                            <span>{p.fullName}</span>
+                            {dossierKeys?.has(`person:${p.id}`) && (
+                              <span
+                                className="w-1.5 h-1.5 rounded-full bg-[#B08D57] shrink-0"
+                                title="Has archival dossier"
+                              />
+                            )}
                           </span>
                         </td>
                         <td className="py-2.5 px-4 font-mono-nums text-xs text-[#8A8F99]">
                           {p.grampsId || p.id}
                         </td>
                         <td className="py-2.5 px-4 font-mono-nums text-xs text-[#5C616B]">
-                          {p.birthYear}–{p.deathYear ?? '…'}
+                          {formatLifeYears(p.birthYear, p.deathYear, {unknownDeath: '…', unknownBoth: '—'})}
                         </td>
                         <td className="py-2.5 px-4 text-xs text-[#5C616B]">
                           {p.occupation || '—'}
@@ -493,7 +536,20 @@ export function ArchiveView({
                         <td className="py-2.5 px-4 text-right font-mono-nums text-xs text-[#1B1E23]">
                           {count}
                         </td>
-                        <td className="py-2.5 px-4 text-right">
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-3">
+                          {onOpenDossier && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenDossier({kind: 'person', id: p.id})}
+                              className={`text-xs font-medium hover:underline cursor-pointer ${
+                                dossierKeys?.has(`person:${p.id}`)
+                                  ? 'text-[#7A5416]'
+                                  : 'text-[#5C616B] hover:text-[#7A5416]'
+                              }`}
+                            >
+                              Dossier
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onAddPersonAndOpenAtlas(p.id)}
@@ -537,7 +593,15 @@ export function ArchiveView({
                           {meta.label}
                         </td>
                         <td className="py-2.5 px-4 font-medium text-[#1B1E23]">
-                          {ev.title}
+                          <span className="inline-flex items-center gap-1.5">
+                            <span>{ev.title}</span>
+                            {dossierKeys?.has(`event:${ev.id}`) && (
+                              <span
+                                className="w-1.5 h-1.5 rounded-full bg-[#B08D57] shrink-0"
+                                title="Has archival dossier"
+                              />
+                            )}
+                          </span>
                         </td>
                         <td className="py-2.5 px-4 text-xs text-[#5C616B]">
                           {place ? place.name : '—'}
@@ -552,6 +616,19 @@ export function ArchiveView({
                             .join(', ')}
                         </td>
                         <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-3">
+                          {onOpenDossier && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenDossier({kind: 'event', id: ev.id})}
+                              className={`text-xs font-medium hover:underline cursor-pointer ${
+                                dossierKeys?.has(`event:${ev.id}`)
+                                  ? 'text-[#7A5416]'
+                                  : 'text-[#5C616B] hover:text-[#7A5416]'
+                              }`}
+                            >
+                              Dossier
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onFocusEventInAtlas(ev.id)}
@@ -593,7 +670,15 @@ export function ArchiveView({
                     return (
                       <tr key={pl.id} className="hover:bg-[#FAF9F5]">
                         <td className="py-2.5 px-4 font-medium text-[#1B1E23]">
-                          {pl.name}
+                          <span className="inline-flex items-center gap-1.5">
+                            <span>{pl.name}</span>
+                            {dossierKeys?.has(`place:${pl.id}`) && (
+                              <span
+                                className="w-1.5 h-1.5 rounded-full bg-[#B08D57] shrink-0"
+                                title="Has archival dossier"
+                              />
+                            )}
+                          </span>
                           {pl.address && (
                             <div className="text-xs font-normal text-[#8A8F99]">
                               {pl.address}
@@ -613,7 +698,20 @@ export function ArchiveView({
                         <td className="py-2.5 px-4 text-right font-mono-nums text-xs text-[#1B1E23]">
                           {count}
                         </td>
-                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-3">
+                          {onOpenDossier && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenDossier({kind: 'place', id: pl.id})}
+                              className={`text-xs font-medium hover:underline cursor-pointer ${
+                                dossierKeys?.has(`place:${pl.id}`)
+                                  ? 'text-[#7A5416]'
+                                  : 'text-[#5C616B] hover:text-[#7A5416]'
+                              }`}
+                            >
+                              Dossier
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onEditPlace(pl.id)}
@@ -639,16 +737,27 @@ export function ArchiveView({
                     <th className="py-2.5 px-4">City</th>
                     <th className="py-2.5 px-4">Bounds (N / S / W / E)</th>
                     <th className="py-2.5 px-4">Slippy Path</th>
+                    {onOpenDossier && <th className="py-2.5 px-4 text-right">Dossier</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#EFECE5]">
-                  {filteredMaps.map((m) => (
+                  {filteredMaps.map((m) => {
+                    const hasDossier = dossierKeys?.has(`map:${m.id}`) ?? false;
+                    return (
                     <tr key={m.id} className="hover:bg-[#FAF9F5]">
                       <td className="py-2.5 px-4 font-mono-nums font-medium text-[#1E3A5F]">
                         {m.year}
                       </td>
                       <td className="py-2.5 px-4 font-medium text-[#1B1E23]">
-                        {m.title}
+                        <span className="inline-flex items-center gap-1.5">
+                          {hasDossier && (
+                            <span
+                              className="w-1.5 h-1.5 rounded-full bg-[#B08D57] shrink-0"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span>{m.title}</span>
+                        </span>
                       </td>
                       <td className="py-2.5 px-4 text-xs text-[#5C616B]">{m.city}</td>
                       <td className="py-2.5 px-4 font-mono-nums text-xs text-[#5C616B]">
@@ -671,8 +780,25 @@ export function ArchiveView({
                           </span>
                         )}
                       </td>
+                      {onOpenDossier && (
+                        <td className="py-2.5 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() => onOpenDossier({kind: 'map', id: m.id})}
+                            className={`h-7 px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer ${
+                              hasDossier
+                                ? 'bg-[#FAF4E8] border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                                : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#FAF9F5]'
+                            }`}
+                          >
+                            <BookOpen className="w-3 h-3" />
+                            <span>Dossier</span>
+                          </button>
+                        </td>
+                      )}
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             )}

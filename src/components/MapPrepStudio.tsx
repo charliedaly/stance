@@ -1,10 +1,11 @@
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import L from 'leaflet';
 import {
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  Crosshair,
   Download,
   FolderTree,
   Globe,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import type {HistoricMapBounds, HistoricMapLayer} from '../types/genealogy';
 import {computeTileCoverage, sliceMapToSlippyZip} from '../utils/geoTiles';
+import {GcpGeoreferencer, type GcpOutput} from './GcpGeoreferencer';
 
 interface MapPrepStudioProps {
   historicMaps: HistoricMapLayer[];
@@ -26,6 +28,7 @@ interface MapPrepStudioProps {
 
 type CornerKey = 'nw' | 'ne' | 'se' | 'sw';
 type StudioMode = 'image' | 'tiles';
+type ImageGeorefMethod = 'gcp' | 'corners';
 
 const CORNER_LABELS: Record<CornerKey, string> = {
   nw: 'NW (Top-Left)',
@@ -138,6 +141,30 @@ export function MapPrepStudio({
     sw: [0.03, 0.96],
   });
 
+  const [imageGeorefMethod, setImageGeorefMethod] = useState<ImageGeorefMethod>('gcp');
+  const [gcpOutput, setGcpOutput] = useState<GcpOutput>({
+    fit: null,
+    rectifiedDataUrl: null,
+    pointCount: 0,
+    completeCount: 0,
+  });
+  const handleGcpOutputChange = useCallback((out: GcpOutput) => {
+    setGcpOutput(out);
+    if (out.fit) {
+      const nextN = Number(out.fit.bounds.north.toFixed(6));
+      const nextS = Number(out.fit.bounds.south.toFixed(6));
+      const nextW = Number(out.fit.bounds.west.toFixed(6));
+      const nextE = Number(out.fit.bounds.east.toFixed(6));
+      setBounds((prev) =>
+        prev.north === nextN &&
+        prev.south === nextS &&
+        prev.west === nextW &&
+        prev.east === nextE
+          ? prev
+          : {north: nextN, south: nextS, west: nextW, east: nextE}
+      );
+    }
+  }, []);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<{done: number; total: number} | null>(
     null
@@ -190,11 +217,30 @@ export function MapPrepStudio({
     return found?.imageUrl || imageScans[0]?.imageUrl || '';
   }, [customImageUrl, selectedSourceId, imageScans]);
 
+  // Track any created object URL so we can cleanly revoke it on replace/unmount
+  const customBlobUrlRef = useRef<string | null>(null);
+  const replaceCustomBlobUrl = useCallback((nextUrl: string | null) => {
+    if (customBlobUrlRef.current && customBlobUrlRef.current !== nextUrl) {
+      URL.revokeObjectURL(customBlobUrlRef.current);
+    }
+    customBlobUrlRef.current = nextUrl && nextUrl.startsWith('blob:') ? nextUrl : null;
+    setCustomImageUrl(nextUrl);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (customBlobUrlRef.current) {
+        URL.revokeObjectURL(customBlobUrlRef.current);
+        customBlobUrlRef.current = null;
+      }
+    };
+  }, []);
+
   const loadExistingMap = (id: string) => {
     const found = imageScans.find((m) => m.id === id);
     if (!found) return;
     setSelectedSourceId(id);
-    setCustomImageUrl(null);
+    replaceCustomBlobUrl(null);
     setTitle(found.title);
     setCity(found.city);
     setYear(found.year);
@@ -215,20 +261,73 @@ export function MapPrepStudio({
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset input value so re-uploading the same file triggers onChange
+    e.target.value = '';
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setCustomImageUrl(reader.result);
+
+    const rawUrl = URL.createObjectURL(file);
+    const probe = new Image();
+    probe.onload = () => {
+      const iw = probe.naturalWidth;
+      const ih = probe.naturalHeight;
+      const maxWorkingSide = 2048;
+
+      const finalize = (finalUrl: string, resizedNote: string) => {
+        replaceCustomBlobUrl(finalUrl);
         setSelectedSourceId('');
         const baseName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
         setTitle(baseName || 'Uploaded Historic Map');
         const yearMatch = baseName.match(/\b(1[5-9]\d{2}|20[0-2]\d)\b/);
         if (yearMatch) setYear(parseInt(yearMatch[1], 10));
-        setMessage({kind: 'ok', text: `Loaded "${file.name}". Mark the four corners and bounds.`});
+        setMessage({
+          kind: 'ok',
+          text:
+            imageGeorefMethod === 'gcp'
+              ? `Loaded "${file.name}"${resizedNote}. Click matching landmarks on the image and modern map (3+ points).`
+              : `Loaded "${file.name}"${resizedNote}. Mark the four corners and bounds.`,
+        });
+      };
+
+      if (Math.max(iw, ih) > maxWorkingSide) {
+        const scale = maxWorkingSide / Math.max(iw, ih);
+        const tw = Math.max(1, Math.round(iw * scale));
+        const th = Math.max(1, Math.round(ih * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(probe, 0, 0, tw, th);
+          canvas.toBlob(
+            (blob) => {
+              URL.revokeObjectURL(rawUrl);
+              if (blob) {
+                finalize(
+                  URL.createObjectURL(blob),
+                  ` (resized from ${iw}×${ih} to ${tw}×${th} for smooth alignment)`
+                );
+              } else {
+                const fallbackUrl = URL.createObjectURL(file);
+                finalize(fallbackUrl, '');
+              }
+            },
+            file.type === 'image/png' ? 'image/png' : 'image/jpeg',
+            0.9
+          );
+          return;
+        }
       }
+
+      finalize(rawUrl, '');
     };
-    reader.readAsDataURL(file);
+    probe.onerror = () => {
+      URL.revokeObjectURL(rawUrl);
+      setMessage({
+        kind: 'err',
+        text: `Could not read "${file.name}". Please upload a valid PNG, JPEG, or WebP image.`,
+      });
+    };
+    probe.src = rawUrl;
   };
 
   const handleImageClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -255,11 +354,19 @@ export function MapPrepStudio({
 
   const tileValidation = useMemo(() => validateTileTemplate(tileUrl), [tileUrl]);
 
-  // Initialize single-image Leaflet preview map when in image mode
+  // Initialize single-image Leaflet preview map when in legacy 4-corner mode
   useEffect(() => {
-    if (mode !== 'image' || !previewMapRef.current || leafletRef.current) return;
+    const container = previewMapRef.current;
+    if (
+      mode !== 'image' ||
+      imageGeorefMethod !== 'corners' ||
+      !container ||
+      leafletRef.current
+    ) {
+      return;
+    }
 
-    const map = L.map(previewMapRef.current, {
+    const map = L.map(container, {
       center: [(bounds.north + bounds.south) / 2, (bounds.west + bounds.east) / 2],
       zoom: 12,
       attributionControl: true,
@@ -271,42 +378,61 @@ export function MapPrepStudio({
     }).addTo(map);
 
     leafletRef.current = map;
+    let lastW = container.clientWidth;
+    let lastH = container.clientHeight;
+    const initTimer = window.setTimeout(() => map.invalidateSize({animate: false}), 120);
 
-    const obs = new ResizeObserver(() => map.invalidateSize({animate: false}));
-    obs.observe(previewMapRef.current);
+    const obs = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (!rect) return;
+      if (Math.abs(rect.width - lastW) > 1 || Math.abs(rect.height - lastH) > 1) {
+        lastW = rect.width;
+        lastH = rect.height;
+        map.invalidateSize({animate: false});
+      }
+    });
+    obs.observe(container);
 
     return () => {
+      window.clearTimeout(initTimer);
       obs.disconnect();
       map.remove();
       leafletRef.current = null;
       overlayRef.current = null;
     };
-  }, [mode]);
+  }, [mode, imageGeorefMethod]);
 
   // Update single-image overlay when image or bounds change
   useEffect(() => {
     const map = leafletRef.current;
-    if (mode !== 'image' || !map || !activeImageUrl) return;
+    if (mode !== 'image' || imageGeorefMethod !== 'corners' || !map || !activeImageUrl) return;
 
     if (overlayRef.current) {
       map.removeLayer(overlayRef.current);
       overlayRef.current = null;
     }
 
-    if (bounds.north <= bounds.south || bounds.east <= bounds.west) return;
+    if (
+      ![bounds.north, bounds.south, bounds.west, bounds.east].every(Number.isFinite) ||
+      bounds.north <= bounds.south ||
+      bounds.east <= bounds.west
+    ) {
+      return;
+    }
 
     const latLngBounds = L.latLngBounds(
       [bounds.south, bounds.west],
       [bounds.north, bounds.east]
     );
+    const isLocalUrl = activeImageUrl.startsWith('blob:') || activeImageUrl.startsWith('data:');
     const ov = L.imageOverlay(activeImageUrl, latLngBounds, {
       opacity,
       interactive: false,
-      crossOrigin: true,
+      ...(isLocalUrl ? {} : {crossOrigin: true}),
     }).addTo(map);
     overlayRef.current = ov;
     map.fitBounds(latLngBounds, {padding: [24, 24]});
-  }, [mode, activeImageUrl, bounds]);
+  }, [mode, imageGeorefMethod, activeImageUrl, bounds]);
 
   useEffect(() => {
     if (overlayRef.current) {
@@ -316,9 +442,10 @@ export function MapPrepStudio({
 
   // Initialize slippy-tile Leaflet preview map when in tiles mode
   useEffect(() => {
-    if (mode !== 'tiles' || !tilePreviewMapRef.current || tileLeafletRef.current) return;
+    const container = tilePreviewMapRef.current;
+    if (mode !== 'tiles' || !container || tileLeafletRef.current) return;
 
-    const map = L.map(tilePreviewMapRef.current, {
+    const map = L.map(container, {
       center: [
         (tileBounds.north + tileBounds.south) / 2,
         (tileBounds.west + tileBounds.east) / 2,
@@ -333,11 +460,23 @@ export function MapPrepStudio({
     }).addTo(map);
 
     tileLeafletRef.current = map;
+    let lastW = container.clientWidth;
+    let lastH = container.clientHeight;
+    const initTimer = window.setTimeout(() => map.invalidateSize({animate: false}), 120);
 
-    const obs = new ResizeObserver(() => map.invalidateSize({animate: false}));
-    obs.observe(tilePreviewMapRef.current);
+    const obs = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (!rect) return;
+      if (Math.abs(rect.width - lastW) > 1 || Math.abs(rect.height - lastH) > 1) {
+        lastW = rect.width;
+        lastH = rect.height;
+        map.invalidateSize({animate: false});
+      }
+    });
+    obs.observe(container);
 
     return () => {
+      window.clearTimeout(initTimer);
       obs.disconnect();
       map.remove();
       tileLeafletRef.current = null;
@@ -502,47 +641,105 @@ export function MapPrepStudio({
     }
   };
 
-  const handlePublishToCatalog = () => {
-    if (bounds.north <= bounds.south || bounds.east <= bounds.west) {
+  const handlePublishToCatalog = async () => {
+    const usingGcp = imageGeorefMethod === 'gcp';
+    if (usingGcp && (!gcpOutput.fit || !gcpOutput.rectifiedDataUrl)) {
+      setMessage({
+        kind: 'err',
+        text: 'Add at least 3 matching control points (image + modern map) before adding to Atlas.',
+      });
+      return;
+    }
+    const effectiveBounds = usingGcp && gcpOutput.fit ? gcpOutput.fit.bounds : bounds;
+    let effectiveImageUrl =
+      usingGcp && gcpOutput.rectifiedDataUrl ? gcpOutput.rectifiedDataUrl : activeImageUrl;
+    if (
+      effectiveBounds.north <= effectiveBounds.south ||
+      effectiveBounds.east <= effectiveBounds.west
+    ) {
       setMessage({kind: 'err', text: 'North must be greater than South, and East greater than West.'});
       return;
     }
+
+    // In 4-corner mode, convert temporary blob URL into a compact data URL so it survives reload
+    if (!usingGcp && effectiveImageUrl.startsWith('blob:')) {
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('load failed'));
+          el.src = effectiveImageUrl;
+        });
+        const maxSide = 1200;
+        const scale = Math.min(1, maxSide / Math.max(1, img.naturalWidth, img.naturalHeight));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          effectiveImageUrl = canvas.toDataURL('image/jpeg', 0.85);
+        }
+      } catch {
+        setMessage({
+          kind: 'err',
+          text: 'Could not encode uploaded image for Atlas storage.',
+        });
+        return;
+      }
+    }
+
     const newLayer: HistoricMapLayer = {
       id: `map-custom-${year}-${Date.now()}`,
       year,
       title: title.trim() || `${city} (${year})`,
       city: city.trim() || 'City',
       attribution: attribution.trim() || 'Personal Archive',
-      imageUrl: activeImageUrl,
-      bounds: {...bounds},
+      imageUrl: effectiveImageUrl,
+      bounds: {...effectiveBounds},
       minZoom: Math.min(minZoom, maxZoom),
       maxZoom: Math.max(minZoom, maxZoom),
       isCustom: true,
-      corners,
+      corners: usingGcp ? undefined : corners,
     };
     onPublishHistoricMap(newLayer);
     setMessage({
       kind: 'ok',
-      text: `Added "${newLayer.title}" (${newLayer.year}) to the Atlas overlay selector.`,
+      text: `Added "${newLayer.title}" (${newLayer.year}) to the Atlas overlay selector${
+        usingGcp && gcpOutput.fit
+          ? ` using ${gcpOutput.completeCount} control points (${gcpOutput.fit.mode.toUpperCase()}).`
+          : '.'
+      }`,
     });
   };
 
   const handleExportZip = async () => {
+    const usingGcp = imageGeorefMethod === 'gcp';
+    if (usingGcp && (!gcpOutput.fit || !gcpOutput.rectifiedDataUrl)) {
+      setMessage({
+        kind: 'err',
+        text: 'Add at least 3 matching control points before exporting tiles.',
+      });
+      return;
+    }
+    const effectiveBounds = usingGcp && gcpOutput.fit ? gcpOutput.fit.bounds : bounds;
+    const effectiveImageUrl =
+      usingGcp && gcpOutput.rectifiedDataUrl ? gcpOutput.rectifiedDataUrl : activeImageUrl;
     setMessage(null);
     setIsExporting(true);
     setExportProgress({done: 0, total: tileCoverage.totalTiles});
     try {
       const {blob, tileCount, filename} = await sliceMapToSlippyZip(
         {
-          imageUrl: activeImageUrl,
+          imageUrl: effectiveImageUrl,
           year,
           title,
           city,
           attribution,
-          bounds,
+          bounds: effectiveBounds,
           minZoom: Math.min(minZoom, maxZoom),
           maxZoom: Math.max(minZoom, maxZoom),
-          corners,
+          corners: usingGcp ? undefined : corners,
         },
         (done, total) => setExportProgress({done, total})
       );
@@ -1003,7 +1200,7 @@ export function MapPrepStudio({
                 </div>
                 <div
                   ref={tilePreviewMapRef}
-                  className="flex-1 min-h-[420px] w-full bg-[#ECEAE3]"
+                  className="h-[440px] w-full relative z-0 bg-[#ECEAE3]"
                 />
                 {previewUrl && tileStats.errors > 0 && (
                   <div className="px-4 py-2 border-t border-[#F2D1D1] bg-[#FDF2F2] text-[11px] text-[#8C3B3B] space-y-1">
@@ -1029,26 +1226,72 @@ export function MapPrepStudio({
         {/* ==================== MODE: SINGLE IMAGE GEOREFERENCE ==================== */}
         {mode === 'image' && (
           <>
-            {/* Source picker strip */}
-            <div className="flex items-center gap-2 flex-wrap text-xs">
-              <span className="text-[#5C616B] mr-1">Built-in archival scans:</span>
-              {imageScans.map((m) => (
+            {/* Source picker strip + alignment method toggle */}
+            <div className="flex items-center justify-between gap-3 flex-wrap text-xs">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[#5C616B] mr-1">Built-in archival scans:</span>
+                {imageScans.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => loadExistingMap(m.id)}
+                    className={`px-3 py-1.5 rounded-md border font-medium transition-colors cursor-pointer ${
+                      selectedSourceId === m.id && !customImageUrl
+                        ? 'bg-[#1E3A5F] text-white border-[#1E3A5F]'
+                        : 'bg-white text-[#1B1E23] border-[#D8D4C9] hover:bg-[#FAF9F5]'
+                    }`}
+                  >
+                    <span className="font-mono-nums">{m.year}</span> · {m.city}
+                  </button>
+                ))}
+              </div>
+
+              <div className="inline-flex items-center p-0.5 bg-[#ECE9E0] rounded-md border border-[#E4E1D9]">
                 <button
-                  key={m.id}
                   type="button"
-                  onClick={() => loadExistingMap(m.id)}
-                  className={`px-3 py-1.5 rounded-md border font-medium transition-colors cursor-pointer ${
-                    selectedSourceId === m.id && !customImageUrl
-                      ? 'bg-[#1E3A5F] text-white border-[#1E3A5F]'
-                      : 'bg-white text-[#1B1E23] border-[#D8D4C9] hover:bg-[#FAF9F5]'
+                  onClick={() => setImageGeorefMethod('gcp')}
+                  className={`px-2.5 py-1 rounded text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer ${
+                    imageGeorefMethod === 'gcp'
+                      ? 'bg-white text-[#1E3A5F] shadow-xs'
+                      : 'text-[#5C616B] hover:text-[#1B1E23]'
                   }`}
                 >
-                  <span className="font-mono-nums">{m.year}</span> · {m.city}
+                  <Crosshair className="w-3 h-3" />
+                  <span>Control points (recommended)</span>
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => setImageGeorefMethod('corners')}
+                  className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer ${
+                    imageGeorefMethod === 'corners'
+                      ? 'bg-white text-[#1E3A5F] shadow-xs'
+                      : 'text-[#5C616B] hover:text-[#1B1E23]'
+                  }`}
+                >
+                  4 corners
+                </button>
+              </div>
             </div>
 
-            {/* Main 2-column workspace: Corner Marker Canvas + Live Leaflet Preview */}
+            {imageGeorefMethod === 'gcp' ? (
+              <GcpGeoreferencer
+                imageUrl={activeImageUrl}
+                imageTitle={title}
+                initialCenter={[
+                  (bounds.north + bounds.south) / 2,
+                  (bounds.west + bounds.east) / 2,
+                ]}
+                cityPresets={CITY_BOUNDS_PRESETS}
+                opacity={opacity}
+                onChangeOpacity={setOpacity}
+                onJumpCity={(nextCity, nextBounds) => {
+                  setCity(nextCity);
+                  setBounds({...nextBounds});
+                }}
+                onOutputChange={handleGcpOutputChange}
+              />
+            ) : (
+            /* Main 2-column workspace: Corner Marker Canvas + Live Leaflet Preview */
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {/* Left: 4-Corner Calibration Canvas */}
               <section className="bg-white border border-[#E4E1D9] rounded-lg overflow-hidden flex flex-col">
@@ -1162,9 +1405,13 @@ export function MapPrepStudio({
                     </span>
                   </div>
                 </div>
-                <div ref={previewMapRef} className="flex-1 min-h-[340px] w-full bg-[#ECEAE3]" />
+                <div
+                  ref={previewMapRef}
+                  className="h-[400px] w-full relative z-0 bg-[#ECEAE3]"
+                />
               </section>
             </div>
+            )}
 
             {/* Lower row: Metadata + Lat/Lon Bounds + Slippy Directory Preview */}
             <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">

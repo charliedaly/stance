@@ -172,3 +172,21 @@ export function extractYear(dateStr?: string): number | null {
   const match = dateStr.trim().match(/(\d{4})/);
   return match ? parseInt(match[1], 10) : null;
 }
+
+export function hasKnownYear(year?: number | null): year is number {
+  return typeof year === 'number' && Number.isFinite(year) && year > 0;
+}
+
+export function formatLifeYears(
+  birthYear?: number | null,
+  deathYear?: number | null,
+  opts?: {unknownDeath?: string; unknownBoth?: string; separator?: string}
+): string {
+  const b = hasKnownYear(birthYear);
+  const d = hasKnownYear(deathYear);
+  const sep = opts?.separator ?? '–';
+  if (b && d) return `${birthYear}${sep}${deathYear}`;
+  if (b) return opts?.unknownDeath ? `${birthYear}${sep}${opts.unknownDeath}` : `${birthYear}`;
+  if (d) return `?${sep}${deathYear}`;
+  return opts?.unknownBoth ?? '';
+}

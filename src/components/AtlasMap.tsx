@@ -1,6 +1,7 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
 import L from 'leaflet';
 import {
+  BookOpen,
   Compass,
   Edit3,
   Eye,
@@ -11,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  DossierTarget,
   HistoricMapLayer,
   LifeEvent,
   Person,
@@ -40,6 +42,8 @@ interface AtlasMapProps {
   onSelectEvent: (eventId: string) => void;
   onInspectEvent: (eventId: string) => void;
   onAddPersonToMap: (personId: string) => void;
+  dossierKeys?: Set<string>;
+  onOpenDossier?: (target: DossierTarget) => void;
 }
 
 type OverlayMode = 'auto' | 'none' | string; // string = historic map id
@@ -59,6 +63,8 @@ export function AtlasMap({
   onSelectEvent,
   onInspectEvent,
   onAddPersonToMap,
+  dossierKeys,
+  onOpenDossier,
 }: AtlasMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -353,23 +359,30 @@ export function AtlasMap({
       );
 
       const size = containsSelected ? 34 : 28;
+      const hasDossierAtPlace =
+        Boolean(dossierKeys?.has(`place:${place.id}`)) ||
+        allEventsAtPlace.some((ev) => dossierKeys?.has(`event:${ev.id}`));
       const badgeHtml =
         totalCount > 1
           ? `<span style="position:absolute;top:-5px;right:-6px;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:${
               hasOtherPeople ? '#8C3B3B' : '#1B1E23'
             };color:#FFFFFF;font-size:10px;font-weight:600;line-height:16px;text-align:center;border:1.5px solid #FFFFFF;font-family:'IBM Plex Mono',monospace;">${totalCount}</span>`
           : '';
+      const dossierDotHtml = hasDossierAtPlace
+        ? `<span style="position:absolute;bottom:-4px;left:-4px;width:10px;height:10px;border-radius:999px;background:#B08D57;border:1.5px solid #FFFFFF;box-shadow:0 1px 3px rgba(0,0,0,0.22);" title="Has archival dossier"></span>`
+        : '';
 
       const iconHtml = `
         <div class="chronoatlas-marker-inner" style="position:relative;width:${size}px;height:${size}px;border-radius:8px;background:#FFFFFF;border:${
-          containsSelected ? '2.5px' : '1.75px'
-        } solid ${personColor};color:${personColor};display:flex;align-items:center;justify-content:center;box-shadow:${
+          containsSelected ? '2.5px' : hasDossierAtPlace ? '2px' : '1.75px'
+        } solid ${containsSelected ? personColor : hasDossierAtPlace ? '#B08D57' : personColor};color:${personColor};display:flex;align-items:center;justify-content:center;box-shadow:${
           containsSelected
             ? '0 4px 14px rgba(30,58,95,0.34)'
             : '0 2px 6px rgba(27,30,35,0.16)'
         };">
           <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">${meta.svgInner}</svg>
           ${badgeHtml}
+          ${dossierDotHtml}
         </div>
       `;
 
@@ -426,6 +439,7 @@ export function AtlasMap({
     activeSet,
     selectedEventId,
     showRoutes,
+    dossierKeys,
     onSelectEvent,
     onInspectEvent,
   ]);
@@ -714,14 +728,34 @@ export function AtlasMap({
                 </p>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => setOpenPlaceId(null)}
-              className="p-1 text-[#5C616B] hover:text-[#1B1E23] cursor-pointer"
-              aria-label="Close place panel"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-0.5 shrink-0">
+              {onOpenDossier && (
+                <button
+                  type="button"
+                  onClick={() => onOpenDossier({kind: 'place', id: openPlace.id})}
+                  className={`p-1 rounded cursor-pointer ${
+                    dossierKeys?.has(`place:${openPlace.id}`)
+                      ? 'text-[#7A5416] bg-[#FAF4E8] hover:bg-[#F3E7CE]'
+                      : 'text-[#5C616B] hover:text-[#7A5416]'
+                  }`}
+                  title={
+                    dossierKeys?.has(`place:${openPlace.id}`)
+                      ? 'Open place dossier'
+                      : 'Write place dossier'
+                  }
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setOpenPlaceId(null)}
+                className="p-1 text-[#5C616B] hover:text-[#1B1E23] cursor-pointer"
+                aria-label="Close place panel"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           <div className="flex-1 overflow-y-auto divide-y divide-[#ECEAE3]">
@@ -757,28 +791,76 @@ export function AtlasMap({
                         {ev.title}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onInspectEvent(ev.id);
-                      }}
-                      className="p-1 text-[#5C616B] hover:text-[#1E3A5F] shrink-0 cursor-pointer"
-                      title={role === 'editor' ? 'Edit event' : 'View details'}
-                    >
-                      {role === 'editor' ? (
-                        <Edit3 className="w-3.5 h-3.5" />
-                      ) : (
-                        <Eye className="w-3.5 h-3.5" />
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      {onOpenDossier && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenDossier({kind: 'event', id: ev.id});
+                          }}
+                          className={`p-1 rounded cursor-pointer ${
+                            dossierKeys?.has(`event:${ev.id}`)
+                              ? 'text-[#7A5416] bg-[#FAF4E8] hover:bg-[#F3E7CE]'
+                              : 'text-[#5C616B] hover:text-[#7A5416]'
+                          }`}
+                          title={
+                            dossierKeys?.has(`event:${ev.id}`)
+                              ? 'Open event dossier'
+                              : 'Write event dossier'
+                          }
+                        >
+                          <BookOpen className="w-3.5 h-3.5" />
+                        </button>
                       )}
-                    </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onInspectEvent(ev.id);
+                        }}
+                        className="p-1 text-[#5C616B] hover:text-[#1E3A5F] shrink-0 cursor-pointer"
+                        title={role === 'editor' ? 'Edit event' : 'View details'}
+                      >
+                        {role === 'editor' ? (
+                          <Edit3 className="w-3.5 h-3.5" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
                   </div>
 
                   {/* People attached to this event + one-click Add to map */}
                   <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
                     {linkedPeople.map((p) => {
                       const onMap = activeSet.has(p.id);
-                      return (
+                      const hasD = Boolean(dossierKeys?.has(`person:${p.id}`));
+                      return onOpenDossier ? (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenDossier({kind: 'person', id: p.id});
+                          }}
+                          className={`inline-flex items-center gap-1.5 hover:underline cursor-pointer ${
+                            hasD ? 'text-[#7A5416] font-medium' : 'text-[#5C616B]'
+                          }`}
+                          title={hasD ? `Open dossier for ${p.fullName}` : `View dossier for ${p.fullName}`}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{backgroundColor: p.colorOverride || p.color}}
+                          />
+                          <span className={onMap && !hasD ? 'text-[#1B1E23] font-medium' : ''}>
+                            {p.givenName} {p.surname}
+                          </span>
+                          {hasD && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57] shrink-0" />
+                          )}
+                        </button>
+                      ) : (
                         <span
                           key={p.id}
                           className="inline-flex items-center gap-1.5 text-[#5C616B]"

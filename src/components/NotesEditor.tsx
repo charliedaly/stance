@@ -72,7 +72,8 @@ export function NotesEditor({
       (n) =>
         !attachedIds.has(n.id) &&
         n.type !== 'ChronoAtlas Story' &&
-        n.type !== 'ChronoAtlas History'
+        n.type !== 'ChronoAtlas History' &&
+        n.type !== 'ChronoAtlas Dossier'
     );
     if (!q) return candidates.slice(0, 20);
     return candidates

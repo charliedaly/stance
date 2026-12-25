@@ -1,4 +1,5 @@
 import type {
+  EntityDossier,
   EventType,
   GenealogyDataset,
   GrampsNote,
@@ -9,6 +10,12 @@ import type {
   Person,
   Place,
   Story,
+  TreeColorMode,
+  TreeLayoutMode,
+  TreeScopeMode,
+  TreeViewPrefs,
+  ViewTab,
+  WorkspacePrefs,
 } from '../types/genealogy';
 import {PERSON_PALETTE, extractYear} from '../utils/eventIcons';
 
@@ -147,7 +154,51 @@ export interface SavedGrampsSession {
   savedAt: number;
 }
 
+export interface SavedGrampsPrefs {
+  baseUrl: string;
+  username: string;
+  rememberMode: RememberSessionMode;
+  wasConnected: boolean;
+  lastConnectedAt?: number;
+}
+
 const STORAGE_SAVED_GRAMPS_KEY = 'chronoatlas_saved_gramps_session_v1';
+const STORAGE_GRAMPS_PREFS_KEY = 'chronoatlas_gramps_prefs_v1';
+
+export function loadSavedGrampsPrefs(): SavedGrampsPrefs | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_GRAMPS_PREFS_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw) as Partial<SavedGrampsPrefs>;
+    const baseUrl =
+      typeof p.baseUrl === 'string' && isValidHttpUrl(p.baseUrl)
+        ? normalizeBaseUrl(p.baseUrl)
+        : 'https://localhost';
+    const username = typeof p.username === 'string' ? p.username : '';
+    const rememberMode: RememberSessionMode =
+      p.rememberMode === 'tab' || p.rememberMode === 'device' ? p.rememberMode : 'off';
+    return {
+      baseUrl,
+      username,
+      rememberMode,
+      wasConnected: Boolean(p.wasConnected),
+      lastConnectedAt:
+        typeof p.lastConnectedAt === 'number' && Number.isFinite(p.lastConnectedAt)
+          ? p.lastConnectedAt
+          : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveGrampsPrefs(prefs: SavedGrampsPrefs): void {
+  try {
+    localStorage.setItem(STORAGE_GRAMPS_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function isValidHttpUrl(value: string): boolean {
   try {
@@ -788,7 +839,7 @@ function transformGrampsPayload(
 
     const birthYear =
       extractYear(birthEv?.startDate) ??
-      (eventYears.length ? Math.min(...eventYears) : 1850);
+      (eventYears.length ? Math.min(...eventYears) : 0);
     const deathYear = extractYear(deathEv?.startDate) ?? undefined;
     const noteHandles = p.note_list?.filter(Boolean);
 
@@ -858,12 +909,16 @@ function transformGrampsPayload(
 // =============================================================================
 
 const mediaBlobCache = new Map<string, string>();
+const mediaBlobDataCache = new Map<string, Blob>();
+const inFlightMediaBlobs = new Map<string, Promise<Blob>>();
 
 export function clearGrampsMediaCache(): void {
   for (const url of mediaBlobCache.values()) {
     URL.revokeObjectURL(url);
   }
   mediaBlobCache.clear();
+  mediaBlobDataCache.clear();
+  inFlightMediaBlobs.clear();
 }
 
 async function cropBlobToRect(
@@ -917,27 +972,50 @@ export async function fetchGrampsMediaBlobUrl(
   if (cached) return cached;
 
   const fullKey = `${cleanUrl}|${mediaHandle}|full`;
-  const existingFull = mediaBlobCache.get(fullKey);
+  let sourceBlob = mediaBlobDataCache.get(fullKey);
 
-  let sourceBlob: Blob;
-  if (existingFull) {
-    sourceBlob = await fetch(existingFull).then((r) => r.blob());
-  } else {
-    const res = await grampsFetch(
-      session,
-      `/api/media/${encodeURIComponent(mediaHandle)}/file`,
-      {},
-      onTokenRefreshed
-    );
-    if (!res.ok) {
-      throw new Error(describeGrampsError(res.status, 'media file'));
+  if (!sourceBlob) {
+    let pending = inFlightMediaBlobs.get(fullKey);
+    if (!pending) {
+      pending = (async () => {
+        let res: Response;
+        try {
+          res = await grampsFetch(
+            session,
+            `/api/media/${encodeURIComponent(mediaHandle)}/file`,
+            {},
+            onTokenRefreshed
+          );
+        } catch (err) {
+          if (err instanceof TypeError) {
+            throw new Error(
+              'Gramps server unreachable — check gramps.localhost or retry'
+            );
+          }
+          throw err;
+        }
+        if (!res.ok) {
+          throw new Error(describeGrampsError(res.status, 'media file'));
+        }
+        const blob = await res.blob();
+        mediaBlobDataCache.set(fullKey, blob);
+        mediaBlobCache.set(fullKey, URL.createObjectURL(blob));
+        return blob;
+      })().finally(() => {
+        inFlightMediaBlobs.delete(fullKey);
+      });
+      inFlightMediaBlobs.set(fullKey, pending);
     }
-    sourceBlob = await res.blob();
-    mediaBlobCache.set(fullKey, URL.createObjectURL(sourceBlob));
+    sourceBlob = await pending;
   }
 
   if (!rect) {
-    return mediaBlobCache.get(fullKey)!;
+    let fullUrl = mediaBlobCache.get(fullKey);
+    if (!fullUrl) {
+      fullUrl = URL.createObjectURL(sourceBlob);
+      mediaBlobCache.set(fullKey, fullUrl);
+    }
+    return fullUrl;
   }
 
   const croppedUrl = await cropBlobToRect(sourceBlob, rect);
@@ -1720,6 +1798,282 @@ export async function saveHistoryMilestonesToGramps(
   return newHandle;
 }
 
+export const WORKSPACE_NOTE_TYPE = 'ChronoAtlas Workspace';
+const WORKSPACE_SCHEMA_ID = 'chronoatlas-workspace-v1';
+const MAX_GRAMPS_MAP_DATA_URL_LEN = 400_000;
+
+export interface StoredWorkspaceState {
+  activePersonIds: string[];
+  treePersonIds?: string[];
+  customMaps: import('../types/genealogy').HistoricMapLayer[];
+  prefs?: WorkspacePrefs;
+}
+
+interface StoredWorkspaceEnvelope {
+  schema: string;
+  activePersonIds: string[];
+  treePersonIds?: string[];
+  customMaps: import('../types/genealogy').HistoricMapLayer[];
+  prefs?: WorkspacePrefs;
+}
+
+const VALID_VIEW_TABS = new Set<ViewTab>([
+  'atlas',
+  'spiral',
+  'stories',
+  'tree',
+  'mapprep',
+  'archive',
+]);
+const VALID_TREE_LAYOUTS = new Set<TreeLayoutMode>(['generations', 'radial', 'force']);
+const VALID_TREE_COLORS = new Set<TreeColorMode>([
+  'surname',
+  'religion',
+  'branch',
+  'generation',
+]);
+const VALID_TREE_SCOPES = new Set<TreeScopeMode>(['all', 'selected', 'path']);
+
+function sanitizeWorkspacePrefs(raw: unknown): WorkspacePrefs | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const p = raw as Record<string, unknown>;
+  const out: WorkspacePrefs = {};
+
+  if (typeof p.activeTab === 'string' && VALID_VIEW_TABS.has(p.activeTab as ViewTab)) {
+    out.activeTab = p.activeTab as ViewTab;
+  }
+  if (p.historyPacks && typeof p.historyPacks === 'object') {
+    const hp = p.historyPacks as Record<string, unknown>;
+    if (
+      typeof hp.general === 'boolean' &&
+      typeof hp.ireland === 'boolean' &&
+      typeof hp.cork === 'boolean' &&
+      typeof hp.custom === 'boolean'
+    ) {
+      out.historyPacks = {
+        general: hp.general,
+        ireland: hp.ireland,
+        cork: hp.cork,
+        custom: hp.custom,
+      };
+    }
+  }
+  if (typeof p.showHistoricalTimeline === 'boolean') {
+    out.showHistoricalTimeline = p.showHistoricalTimeline;
+  }
+  if (typeof p.atlasOverlayMode === 'string' && p.atlasOverlayMode.trim()) {
+    out.atlasOverlayMode = p.atlasOverlayMode;
+  }
+  if (p.tree && typeof p.tree === 'object') {
+    const t = p.tree as Record<string, unknown>;
+    const tree: Partial<TreeViewPrefs> = {};
+    if (
+      typeof t.layoutMode === 'string' &&
+      VALID_TREE_LAYOUTS.has(t.layoutMode as TreeLayoutMode)
+    ) {
+      tree.layoutMode = t.layoutMode as TreeLayoutMode;
+    }
+    if (
+      typeof t.colorMode === 'string' &&
+      VALID_TREE_COLORS.has(t.colorMode as TreeColorMode)
+    ) {
+      tree.colorMode = t.colorMode as TreeColorMode;
+    }
+    if (
+      typeof t.scopeMode === 'string' &&
+      VALID_TREE_SCOPES.has(t.scopeMode as TreeScopeMode)
+    ) {
+      tree.scopeMode = t.scopeMode as TreeScopeMode;
+    }
+    if (typeof t.includeDescendants === 'boolean') {
+      tree.includeDescendants = t.includeDescendants;
+    }
+    if (typeof t.lensEnabled === 'boolean') {
+      tree.lensEnabled = t.lensEnabled;
+    }
+    if (
+      tree.layoutMode &&
+      tree.colorMode &&
+      tree.scopeMode &&
+      typeof tree.includeDescendants === 'boolean' &&
+      typeof tree.lensEnabled === 'boolean'
+    ) {
+      out.tree = tree as TreeViewPrefs;
+    }
+  }
+
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export function extractWorkspaceStateFromNotes(notesCatalog?: GrampsNote[]): {
+  noteHandle: string | null;
+  activePersonIds: string[] | null;
+  treePersonIds: string[] | null;
+  customMaps: import('../types/genealogy').HistoricMapLayer[] | null;
+  prefs: WorkspacePrefs | null;
+} {
+  if (!notesCatalog?.length) {
+    return {
+      noteHandle: null,
+      activePersonIds: null,
+      treePersonIds: null,
+      customMaps: null,
+      prefs: null,
+    };
+  }
+  for (const note of notesCatalog) {
+    if (note.type !== WORKSPACE_NOTE_TYPE || !note.text.trim()) continue;
+    try {
+      const parsed = JSON.parse(note.text) as Partial<StoredWorkspaceEnvelope>;
+      if (!parsed || typeof parsed !== 'object') continue;
+      const activePersonIds = Array.isArray(parsed.activePersonIds)
+        ? parsed.activePersonIds.filter((id): id is string => typeof id === 'string')
+        : null;
+      const treePersonIds = Array.isArray(parsed.treePersonIds)
+        ? parsed.treePersonIds.filter((id): id is string => typeof id === 'string')
+        : null;
+      const customMaps = Array.isArray(parsed.customMaps)
+        ? parsed.customMaps.filter(
+            (m): m is import('../types/genealogy').HistoricMapLayer =>
+              Boolean(
+                m &&
+                  typeof m.id === 'string' &&
+                  typeof m.title === 'string' &&
+                  m.bounds &&
+                  typeof m.bounds.north === 'number'
+              )
+          )
+        : null;
+      const prefs = sanitizeWorkspacePrefs(parsed.prefs);
+      return {
+        noteHandle: note.id,
+        activePersonIds,
+        treePersonIds,
+        customMaps,
+        prefs,
+      };
+    } catch {
+      // Ignore malformed workspace JSON notes
+    }
+  }
+  return {
+    noteHandle: null,
+    activePersonIds: null,
+    treePersonIds: null,
+    customMaps: null,
+    prefs: null,
+  };
+}
+
+export function filterMapsForGrampsSync(
+  customMaps: import('../types/genealogy').HistoricMapLayer[]
+): {
+  syncableMaps: import('../types/genealogy').HistoricMapLayer[];
+  skippedCount: number;
+} {
+  const syncableMaps: import('../types/genealogy').HistoricMapLayer[] = [];
+  let skippedCount = 0;
+  for (const m of customMaps) {
+    const isHugeDataUrl =
+      typeof m.imageUrl === 'string' &&
+      m.imageUrl.startsWith('data:') &&
+      m.imageUrl.length > MAX_GRAMPS_MAP_DATA_URL_LEN &&
+      !m.tileUrlTemplate;
+    if (isHugeDataUrl) {
+      skippedCount++;
+      continue;
+    }
+    // Strip oversized inline preview image if a real tileUrlTemplate is present so the note stays light
+    if (
+      typeof m.imageUrl === 'string' &&
+      m.imageUrl.startsWith('data:') &&
+      m.imageUrl.length > MAX_GRAMPS_MAP_DATA_URL_LEN &&
+      m.tileUrlTemplate
+    ) {
+      syncableMaps.push({...m, imageUrl: ''});
+    } else {
+      syncableMaps.push(m);
+    }
+  }
+  return {syncableMaps, skippedCount};
+}
+
+export async function saveWorkspaceStateToGramps(
+  session: GrampsSession,
+  state: StoredWorkspaceState,
+  existingNoteHandle: string | null,
+  onTokenRefreshed?: TokenRefreshCallback
+): Promise<{noteHandle: string; skippedMaps: number; serialized: string}> {
+  const {syncableMaps, skippedCount} = filterMapsForGrampsSync(state.customMaps);
+  const envelope: StoredWorkspaceEnvelope = {
+    schema: WORKSPACE_SCHEMA_ID,
+    activePersonIds: state.activePersonIds,
+    ...(state.treePersonIds ? {treePersonIds: state.treePersonIds} : {}),
+    customMaps: syncableMaps,
+    ...(state.prefs ? {prefs: state.prefs} : {}),
+  };
+  const serialized = JSON.stringify(envelope, null, 2);
+
+  if (existingNoteHandle && !existingNoteHandle.startsWith('N-local-')) {
+    const getRes = await grampsFetch(
+      session,
+      `/api/notes/${encodeURIComponent(existingNoteHandle)}`,
+      {},
+      onTokenRefreshed
+    );
+    if (!getRes.ok) {
+      throw new Error(describeGrampsError(getRes.status, 'reading workspace note'));
+    }
+    const existing = (await getRes.json()) as Record<string, unknown>;
+    const putRes = await grampsFetch(
+      session,
+      `/api/notes/${encodeURIComponent(existingNoteHandle)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          ...existing,
+          type: WORKSPACE_NOTE_TYPE,
+          text: {
+            ...(existing.text as Record<string, unknown> | undefined),
+            _class: 'StyledText',
+            string: serialized,
+          },
+        }),
+      },
+      onTokenRefreshed
+    );
+    if (!putRes.ok) {
+      throw new Error(describeGrampsError(putRes.status, 'updating workspace note'));
+    }
+    return {noteHandle: existingNoteHandle, skippedMaps: skippedCount, serialized};
+  }
+
+  const createRes = await grampsFetch(
+    session,
+    '/api/notes/',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        type: WORKSPACE_NOTE_TYPE,
+        private: false,
+        text: {_class: 'StyledText', string: serialized, tags: []},
+      }),
+    },
+    onTokenRefreshed
+  );
+  if (!createRes.ok) {
+    throw new Error(describeGrampsError(createRes.status, 'creating workspace note'));
+  }
+  const created = (await createRes.json()) as
+    | Array<{new?: {handle?: string}}>
+    | {handle?: string};
+  const newHandle = Array.isArray(created) ? created[0]?.new?.handle : created?.handle;
+  if (!newHandle) {
+    throw new Error('Gramps Web did not return a handle for the workspace note.');
+  }
+  return {noteHandle: newHandle, skippedMaps: skippedCount, serialized};
+}
+
 /**
  * Delete a story's backing Note from Gramps Web.
  */
@@ -1737,6 +2091,156 @@ export async function deleteStoryFromGramps(
   );
   if (!res.ok && res.status !== 404) {
     throw new Error(describeGrampsError(res.status, 'deleting story note'));
+  }
+}
+
+// =============================================================================
+// Entity Dossiers Stored as Structured Gramps Notes (type: "ChronoAtlas Dossier")
+// =============================================================================
+
+export const DOSSIER_NOTE_TYPE = 'ChronoAtlas Dossier';
+const DOSSIER_SCHEMA_ID = 'chronoatlas-dossier-v1';
+
+interface StoredDossierEnvelope {
+  schema: string;
+  dossier: Omit<EntityDossier, 'grampsNoteHandle'>;
+}
+
+export function extractDossiersFromNotes(
+  notesCatalog?: GrampsNote[]
+): Record<string, EntityDossier> {
+  const map: Record<string, EntityDossier> = {};
+  if (!notesCatalog?.length) return map;
+  for (const note of notesCatalog) {
+    if (note.type !== DOSSIER_NOTE_TYPE || !note.text.trim()) continue;
+    try {
+      const parsed = JSON.parse(note.text) as StoredDossierEnvelope | EntityDossier;
+      const candidate =
+        parsed && typeof parsed === 'object' && 'dossier' in parsed && parsed.dossier
+          ? parsed.dossier
+          : (parsed as EntityDossier);
+      if (
+        candidate?.entityId &&
+        (candidate.entityKind === 'person' ||
+          candidate.entityKind === 'place' ||
+          candidate.entityKind === 'event' ||
+          candidate.entityKind === 'media' ||
+          candidate.entityKind === 'story' ||
+          candidate.entityKind === 'map')
+      ) {
+        const key = candidate.key || `${candidate.entityKind}:${candidate.entityId}`;
+        map[key] = {
+          ...candidate,
+          key,
+          body: typeof candidate.body === 'string' ? candidate.body : '',
+          updatedAt: candidate.updatedAt || new Date().toISOString(),
+          grampsNoteHandle: note.id,
+        };
+      }
+    } catch {
+      // Ignore malformed JSON notes without breaking dataset loading
+    }
+  }
+  return map;
+}
+
+export async function saveDossierToGramps(
+  session: GrampsSession,
+  dossier: EntityDossier,
+  onTokenRefreshed?: TokenRefreshCallback
+): Promise<EntityDossier> {
+  const {grampsNoteHandle: existingHandle, ...rest} = dossier;
+  const sanitizedDossier: Omit<EntityDossier, 'grampsNoteHandle'> = {
+    ...rest,
+    media: rest.media
+      ? rest.media.map((m) =>
+          m.url && m.url.startsWith('data:') ? {...m, url: undefined} : m
+        )
+      : undefined,
+  };
+  const envelope: StoredDossierEnvelope = {
+    schema: DOSSIER_SCHEMA_ID,
+    dossier: sanitizedDossier,
+  };
+  const serialized = JSON.stringify(envelope, null, 2);
+
+  if (existingHandle && !existingHandle.startsWith('N-local-')) {
+    const getRes = await grampsFetch(
+      session,
+      `/api/notes/${encodeURIComponent(existingHandle)}`,
+      {},
+      onTokenRefreshed
+    );
+    if (!getRes.ok) {
+      throw new Error(describeGrampsError(getRes.status, 'reading dossier note'));
+    }
+    const existing = (await getRes.json()) as Record<string, unknown>;
+    const putRes = await grampsFetch(
+      session,
+      `/api/notes/${encodeURIComponent(existingHandle)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          ...existing,
+          type: DOSSIER_NOTE_TYPE,
+          text: {
+            ...(existing.text as Record<string, unknown> | undefined),
+            _class: 'StyledText',
+            string: serialized,
+          },
+        }),
+      },
+      onTokenRefreshed
+    );
+    if (!putRes.ok) {
+      throw new Error(describeGrampsError(putRes.status, 'updating dossier note'));
+    }
+    return dossier;
+  }
+
+  const createRes = await grampsFetch(
+    session,
+    '/api/notes/',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        type: DOSSIER_NOTE_TYPE,
+        private: false,
+        text: {_class: 'StyledText', string: serialized, tags: []},
+      }),
+    },
+    onTokenRefreshed
+  );
+  if (!createRes.ok) {
+    throw new Error(describeGrampsError(createRes.status, 'creating dossier note'));
+  }
+  const created = (await createRes.json()) as
+    | Array<{new?: {handle?: string}}>
+    | {handle?: string};
+  const newHandle = Array.isArray(created) ? created[0]?.new?.handle : created?.handle;
+  if (!newHandle) {
+    throw new Error('Gramps Web did not return a handle for the dossier note.');
+  }
+  return {
+    ...dossier,
+    grampsNoteHandle: newHandle,
+  };
+}
+
+export async function deleteDossierFromGramps(
+  session: GrampsSession,
+  grampsNoteHandle: string,
+  onTokenRefreshed?: TokenRefreshCallback
+): Promise<void> {
+  if (!grampsNoteHandle || grampsNoteHandle.startsWith('N-local-')) return;
+  const res = await grampsFetch(
+    session,
+    `/api/notes/${encodeURIComponent(grampsNoteHandle)}`,
+    {method: 'DELETE'},
+    onTokenRefreshed
+  );
+  if (!res.ok && res.status !== 404) {
+    throw new Error(describeGrampsError(res.status, 'deleting dossier note'));
   }
 }
 

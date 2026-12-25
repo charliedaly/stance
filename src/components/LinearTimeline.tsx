@@ -2,6 +2,7 @@ import {useEffect, useMemo, useRef, useState} from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  BookOpen,
   CalendarPlus,
   Check,
   ChevronDown,
@@ -16,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  DossierTarget,
   HistoricalMilestone,
   HistoryPackPrefs,
   LifeEvent,
@@ -27,6 +29,8 @@ import {
   EVENT_TYPE_META,
   PERSON_PALETTE,
   formatEventDate,
+  formatLifeYears,
+  hasKnownYear,
   parseDateToDecimalYear,
 } from '../utils/eventIcons';
 
@@ -39,6 +43,8 @@ interface LinearTimelineProps {
   historyPacks?: HistoryPackPrefs;
   onChangeHistoryPacks?: (next: HistoryPackPrefs) => void;
   historySourceCounts?: Record<keyof HistoryPackPrefs, number>;
+  showHistorical?: boolean;
+  onChangeShowHistorical?: (next: boolean) => void;
   selectedEventId: string | null;
   role: UserRole;
   expanded?: boolean;
@@ -53,6 +59,8 @@ interface LinearTimelineProps {
   onFitPersonEvents?: (personId: string) => void;
   onAddNewEvent?: () => void;
   onAddEventAt?: (personId: string, year: number) => void;
+  dossierKeys?: Set<string>;
+  onOpenDossier?: (target: DossierTarget) => void;
 }
 
 const BRANCH_COLORS: Record<string, string> = {
@@ -137,6 +145,8 @@ export function LinearTimeline({
   historyPacks,
   onChangeHistoryPacks,
   historySourceCounts,
+  showHistorical: controlledShowHistorical,
+  onChangeShowHistorical,
   selectedEventId,
   role,
   expanded = false,
@@ -151,10 +161,19 @@ export function LinearTimeline({
   onFitPersonEvents,
   onAddNewEvent,
   onAddEventAt,
+  dossierKeys,
+  onOpenDossier,
 }: LinearTimelineProps) {
   const initialPrefs = useMemo(loadTimelinePrefs, []);
   const [zoom, setZoom] = useState(initialPrefs.zoom);
-  const [showHistorical, setShowHistorical] = useState(initialPrefs.showHistorical);
+  const [localShowHistorical, setLocalShowHistorical] = useState(initialPrefs.showHistorical);
+  const showHistorical =
+    controlledShowHistorical !== undefined ? controlledShowHistorical : localShowHistorical;
+  const setShowHistorical = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(showHistorical) : next;
+    setLocalShowHistorical(resolved);
+    onChangeShowHistorical?.(resolved);
+  };
   const [colorByBranch, setColorByBranch] = useState(initialPrefs.colorByBranch);
   const [showRowControls, setShowRowControls] = useState(initialPrefs.showRowControls);
   const [showPicker, setShowPicker] = useState(false);
@@ -230,7 +249,7 @@ export function LinearTimeline({
         getBranchName(p).toLowerCase().includes(q) ||
         (p.occupation || '').toLowerCase().includes(q) ||
         (p.grampsId || '').toLowerCase().includes(q) ||
-        String(p.birthYear).includes(q)
+        (hasKnownYear(p.birthYear) && String(p.birthYear).includes(q))
     );
   }, [people, peopleSearch, activePersonIds]);
 
@@ -287,9 +306,14 @@ export function LinearTimeline({
     let min = Infinity;
     let max = -Infinity;
     for (const p of activePeople) {
-      if (p.birthYear < min) min = p.birthYear;
-      const end = p.deathYear ?? Math.max(p.birthYear + 65, 1960);
-      if (end > max) max = end;
+      if (hasKnownYear(p.birthYear)) {
+        if (p.birthYear < min) min = p.birthYear;
+        const end = p.deathYear ?? Math.max(p.birthYear + 65, 1960);
+        if (end > max) max = end;
+      } else if (hasKnownYear(p.deathYear)) {
+        if (p.deathYear - 65 < min) min = p.deathYear - 65;
+        if (p.deathYear > max) max = p.deathYear;
+      }
     }
     for (const ev of events) {
       if (!ev.personIds.some((id) => activePersonIds.includes(id))) continue;
@@ -297,6 +321,9 @@ export function LinearTimeline({
       const ey = parseDateToDecimalYear(ev.endDate);
       if (sy !== null && sy < min) min = Math.floor(sy);
       if (ey !== null && ey > max) max = Math.ceil(ey);
+    }
+    if (!Number.isFinite(min) || !Number.isFinite(max)) {
+      return {minYear: 1840, maxYear: 1960};
     }
     const paddedMin = Math.floor((min - 3) / 10) * 10;
     const paddedMax = Math.ceil((max + 4) / 10) * 10;
@@ -412,7 +439,9 @@ export function LinearTimeline({
         const ba = getBranchName(a);
         const bb = getBranchName(b);
         if (ba !== bb) return ba.localeCompare(bb);
-        return a.birthYear - b.birthYear;
+        const ya = hasKnownYear(a.birthYear) ? a.birthYear : 9999;
+        const yb = hasKnownYear(b.birthYear) ? b.birthYear : 9999;
+        return ya - yb;
       })
       .map((p) => p.id);
     onReorderPeople(sorted);
@@ -420,8 +449,12 @@ export function LinearTimeline({
 
   const handleFitPerson = (p: Person) => {
     const pEvents = events.filter((ev) => ev.personIds.includes(p.id));
-    let start = p.birthYear;
-    let end = p.deathYear ?? p.birthYear + 65;
+    let start = hasKnownYear(p.birthYear) ? p.birthYear : minYear;
+    let end = hasKnownYear(p.deathYear)
+      ? p.deathYear
+      : hasKnownYear(p.birthYear)
+      ? p.birthYear + 65
+      : maxYear;
 
     if (pEvents.length > 0) {
       let minEv = Infinity;
@@ -756,7 +789,7 @@ export function LinearTimeline({
                             </span>
                           </span>
                           <span className="text-[10px] font-mono-nums text-[#8A8F99] shrink-0">
-                            {p.birthYear}
+                            {hasKnownYear(p.birthYear) ? p.birthYear : ''}
                           </span>
                         </label>
                       );
@@ -871,12 +904,23 @@ export function LinearTimeline({
                             : p.fullName
                         }
                       >
-                        <div className="text-xs font-medium text-[#1B1E23] truncate leading-tight">
-                          {p.givenName} {p.surname}
+                        <div className="text-xs font-medium text-[#1B1E23] truncate leading-tight flex items-center gap-1">
+                          <span className="truncate">
+                            {p.givenName} {p.surname}
+                          </span>
+                          {dossierKeys?.has(`person:${p.id}`) && (
+                            <span
+                              className="w-1.5 h-1.5 rounded-full bg-[#B08D57] shrink-0"
+                              title="Has archival dossier"
+                            />
+                          )}
                         </div>
                         <div className="text-[10px] text-[#8A8F99] truncate mt-0.5">
                           <span className="font-mono-nums">
-                            {p.birthYear}–{p.deathYear ?? '…'}
+                            {formatLifeYears(p.birthYear, p.deathYear, {
+                              unknownDeath: '…',
+                              unknownBoth: 'Dates unknown',
+                            })}
                           </span>
                           {' · '}
                           <span>{getBranchName(p)}</span>
@@ -944,7 +988,14 @@ export function LinearTimeline({
                         <button
                           type="button"
                           disabled={role !== 'editor' || !onAddEventAt}
-                          onClick={() => onAddEventAt?.(p.id, p.birthYear + 20)}
+                          onClick={() =>
+                            onAddEventAt?.(
+                              p.id,
+                              hasKnownYear(p.birthYear)
+                                ? p.birthYear + 20
+                                : Math.round((minYear + maxYear) / 2)
+                            )
+                          }
                           className="w-5 h-5 rounded flex items-center justify-center text-[#5C616B] hover:bg-[#EAE7DF] hover:text-[#1E3A5F] disabled:opacity-30 cursor-pointer"
                           title={
                             role === 'editor'
@@ -1039,8 +1090,24 @@ export function LinearTimeline({
                 {/* Person swimlanes */}
                 {activePeople.map((p) => {
                   const c = resolveColor(p);
-                  const lifeStart = p.birthYear;
-                  const lifeEnd = p.deathYear ?? Math.max(p.birthYear + 65, maxYear - 4);
+                  const evYears = events
+                    .filter((ev) => ev.personIds.includes(p.id))
+                    .map((ev) => parseDateToDecimalYear(ev.startDate))
+                    .filter((y): y is number => y !== null);
+                  const lifeStart = hasKnownYear(p.birthYear)
+                    ? p.birthYear
+                    : evYears.length > 0
+                    ? Math.floor(Math.min(...evYears))
+                    : hasKnownYear(p.deathYear)
+                    ? p.deathYear - 65
+                    : minYear;
+                  const lifeEnd = hasKnownYear(p.deathYear)
+                    ? p.deathYear
+                    : hasKnownYear(p.birthYear)
+                    ? Math.max(p.birthYear + 65, maxYear - 4)
+                    : evYears.length > 0
+                    ? Math.ceil(Math.max(...evYears))
+                    : maxYear;
                   const startPct = Math.max(0, Math.min(100, pctAtYear(lifeStart)));
                   const endPct = Math.max(startPct + 1, Math.min(100, pctAtYear(lifeEnd)));
 
@@ -1136,7 +1203,9 @@ export function LinearTimeline({
                             className={`absolute top-1/2 h-[7px] rounded-full border cursor-pointer transition-opacity ${
                               isSelected
                                 ? 'ring-2 ring-offset-1 ring-[#1E3A5F]'
-                                : 'hover:opacity-55'
+                                : dossierKeys?.has(`event:${ev.id}`)
+                                  ? 'ring-2 ring-offset-1 ring-[#B08D57]'
+                                  : 'hover:opacity-55'
                             }`}
                             aria-label={`${ev.title} (${formatEventDate(ev.startDate, ev.endDate)})`}
                           />
@@ -1182,7 +1251,9 @@ export function LinearTimeline({
                             className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 cursor-pointer transition-transform flex items-center justify-center ${
                               isSelected
                                 ? 'w-[14px] h-[14px] scale-110 z-10 ring-4 ring-[#1E3A5F]/20'
-                                : 'w-[10px] h-[10px] hover:scale-125 z-0'
+                                : dossierKeys?.has(`event:${ev.id}`)
+                                  ? 'w-[12px] h-[12px] z-[5] ring-2 ring-[#B08D57] ring-offset-1 hover:scale-125'
+                                  : 'w-[10px] h-[10px] hover:scale-125 z-0'
                             } ${!hasCoords ? 'border-dashed' : ''}`}
                             aria-label={`${ev.title} (${formatEventDate(ev.startDate)})`}
                           >
@@ -1454,13 +1525,30 @@ export function LinearTimeline({
             : 'Double-click event to inspect'}
         </span>
         {selectedEvent && (
-          <button
-            type="button"
-            onClick={() => onInspectEvent(selectedEvent.id)}
-            className="text-[#1E3A5F] font-medium hover:underline truncate max-w-[260px] cursor-pointer shrink-0"
-          >
-            {formatEventDate(selectedEvent.startDate)} · {selectedEvent.title}
-          </button>
+          <div className="flex items-center gap-2 shrink-0 min-w-0">
+            {onOpenDossier && (
+              <button
+                type="button"
+                onClick={() => onOpenDossier({kind: 'event', id: selectedEvent.id})}
+                className={`px-2 py-0.5 rounded border inline-flex items-center gap-1 font-medium cursor-pointer ${
+                  dossierKeys?.has(`event:${selectedEvent.id}`)
+                    ? 'bg-[#FAF4E8] border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                    : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:text-[#7A5416]'
+                }`}
+                title="Open event dossier"
+              >
+                <BookOpen className="w-3 h-3 text-[#B08D57]" />
+                <span>Dossier</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onInspectEvent(selectedEvent.id)}
+              className="text-[#1E3A5F] font-medium hover:underline truncate max-w-[260px] cursor-pointer shrink-0"
+            >
+              {formatEventDate(selectedEvent.startDate)} · {selectedEvent.title}
+            </button>
+          </div>
         )}
       </div>
     </div>

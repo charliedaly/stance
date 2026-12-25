@@ -6,9 +6,11 @@ import {
   clearGrampsMediaCache,
   clearSavedGrampsSession,
   fetchFromGrampsWeb,
+  loadSavedGrampsPrefs,
   loadSavedGrampsSession,
   normalizeBaseUrl,
   parseImportedDataset,
+  saveGrampsPrefs,
   saveGrampsRefreshSession,
   type RememberSessionMode,
 } from '../services/grampsClient';
@@ -42,14 +44,16 @@ export function GrampsModal({
   onResetSample,
   onClose,
 }: GrampsModalProps) {
+  const savedPrefs = loadSavedGrampsPrefs();
+  const savedSession = loadSavedGrampsSession();
   const [baseUrl, setBaseUrl] = useState(
-    activeSession?.baseUrl || 'https://localhost'
+    activeSession?.baseUrl || savedSession?.baseUrl || savedPrefs?.baseUrl || 'https://localhost'
   );
-  const [username, setUsername] = useState('');
+  const [username, setUsername] = useState(savedPrefs?.username || '');
   const [password, setPassword] = useState('');
   const [token, setToken] = useState('');
   const [rememberMode, setRememberMode] = useState<RememberSessionMode>(
-    () => loadSavedGrampsSession()?.mode || 'off'
+    () => savedSession?.mode || savedPrefs?.rememberMode || 'off'
   );
   const [cachedPhotoCount, setCachedPhotoCount] = useState<number>(0);
   const [loading, setLoading] = useState(false);
@@ -116,6 +120,13 @@ export function GrampsModal({
         nextSession.refreshToken,
         nextSession.refreshToken ? rememberMode : 'off'
       );
+      saveGrampsPrefs({
+        baseUrl: cleanUrl,
+        username: username.trim() || savedPrefs?.username || '',
+        rememberMode,
+        wasConnected: true,
+        lastConnectedAt: Date.now(),
+      });
       onLoadDataset(dataset, nextSession);
       setPassword('');
       setToken('');
@@ -131,6 +142,8 @@ export function GrampsModal({
           ? ' Saved refresh token until this tab closes.'
           : nextSession.refreshToken
           ? ' Auto-refresh keeps your session alive while this tab stays open.'
+          : rememberMode !== 'off'
+          ? ' Note: could not save sign-in across reloads because no refresh token was returned (sign in with username & password instead of a pasted token).'
           : '';
       setStatus({
         kind: dataset.syncWarnings?.length ? 'err' : 'ok',
@@ -238,6 +251,16 @@ export function GrampsModal({
                   Retry now
                 </button>
               )}
+            </div>
+          )}
+
+          {!activeSession && savedPrefs?.wasConnected && !status && (
+            <div className="px-3.5 py-2 rounded-md border bg-[#EEF2F6] border-[#C6D2E0] text-[#1E3A5F]">
+              Last connected to{' '}
+              <span className="font-mono-nums font-medium">{savedPrefs.baseUrl}</span>.
+              {savedSession
+                ? ' Click Sync to pull the latest changes.'
+                : ' Sign in again to reconnect (choose “Across reloads” below to stay signed in).'}
             </div>
           )}
 
@@ -353,6 +376,13 @@ export function GrampsModal({
                 onChange={(e) => {
                   const next = e.target.value as RememberSessionMode;
                   setRememberMode(next);
+                  saveGrampsPrefs({
+                    baseUrl: baseUrl.trim() || savedPrefs?.baseUrl || 'https://localhost',
+                    username: username.trim() || savedPrefs?.username || '',
+                    rememberMode: next,
+                    wasConnected: Boolean(activeSession || savedPrefs?.wasConnected),
+                    lastConnectedAt: savedPrefs?.lastConnectedAt,
+                  });
                   if (activeSession?.refreshToken) {
                     saveGrampsRefreshSession(
                       activeSession.baseUrl,
@@ -378,7 +408,13 @@ export function GrampsModal({
                   onClick={() => {
                     clearGrampsMediaCache();
                     clearSavedGrampsSession();
-                    setRememberMode('off');
+                    saveGrampsPrefs({
+                      baseUrl: baseUrl.trim() || savedPrefs?.baseUrl || 'https://localhost',
+                      username: username.trim() || savedPrefs?.username || '',
+                      rememberMode,
+                      wasConnected: false,
+                      lastConnectedAt: savedPrefs?.lastConnectedAt,
+                    });
                     onDisconnect();
                     setStatus({
                       kind: 'ok',

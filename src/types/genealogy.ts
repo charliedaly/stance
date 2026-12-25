@@ -62,7 +62,8 @@ export interface PendingGrampsChange {
     | 'place-save'
     | 'story-save'
     | 'story-delete'
-    | 'history-save';
+    | 'history-save'
+    | 'workspace-save';
   label: string;
   timestamp: string;
   error?: string;
@@ -192,6 +193,8 @@ export interface StoryStop {
   personIds: string[];
   yearLabel?: string;
   mapZoom?: number;
+  /** Whether this stop displays the Map & Timeline or the Family Tree */
+  viewMode?: 'map' | 'tree';
 }
 
 export interface Story {
@@ -200,6 +203,8 @@ export interface Story {
   title: string;
   subtitle: string;
   createdAt: string;
+  /** Optional custom list of people shown in this story's Family Tree view */
+  treePersonIds?: string[];
   stops: StoryStop[];
 }
 
@@ -207,5 +212,48 @@ export type UserRole = 'viewer' | 'editor';
 export type ViewTab = 'atlas' | 'spiral' | 'stories' | 'tree' | 'mapprep' | 'archive';
 export type TimelineMode = 'linear' | 'spiral';
 export type AtlasLayout = 'stacked' | 'side';
+export type TreeLayoutMode = 'generations' | 'radial' | 'force';
+export type TreeColorMode = 'surname' | 'religion' | 'branch' | 'generation';
+export type TreeScopeMode = 'all' | 'selected' | 'path';
 
+export interface TreeViewPrefs {
+  layoutMode: TreeLayoutMode;
+  colorMode: TreeColorMode;
+  scopeMode: TreeScopeMode;
+  includeDescendants: boolean;
+  lensEnabled: boolean;
+}
+
+export interface WorkspacePrefs {
+  activeTab?: ViewTab;
+  historyPacks?: HistoryPackPrefs;
+  showHistoricalTimeline?: boolean;
+  atlasOverlayMode?: string;
+  tree?: TreeViewPrefs;
+}
+
+export type DossierEntityKind = 'person' | 'place' | 'event' | 'media' | 'story' | 'map';
+
+export interface DossierTarget {
+  kind: DossierEntityKind;
+  id: string;
+}
+
+export interface EntityDossier {
+  /** Stable key in the form `${entityKind}:${entityId}` */
+  key: string;
+  entityKind: DossierEntityKind;
+  entityId: string;
+  summary?: string;
+  /** Plain narrative text supporting inline `[[person|place|event|media|story|map:ID|Label]]` mentions */
+  body: string;
+  /** Optional photos or cropped certificate scans attached to this dossier */
+  media?: MediaAttachment[];
+  updatedAt: string;
+  grampsNoteHandle?: string;
+  /** True when drafted automatically and awaiting human review */
+  needsReview?: boolean;
+  /** Marks origin when drafted automatically */
+  reviewSource?: 'ai-draft';
+}
 

@@ -1,5 +1,7 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {
+  BookOpen,
+  Check,
   CircleDot,
   Compass,
   GitBranch,
@@ -7,6 +9,7 @@ import {
   Minus,
   Network,
   Plus,
+  RotateCcw,
   Route,
   Search,
   Sparkles,
@@ -15,7 +18,15 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type {Person} from '../types/genealogy';
+import type {
+  DossierTarget,
+  Person,
+  Story,
+  TreeColorMode,
+  TreeLayoutMode,
+  TreeScopeMode,
+  TreeViewPrefs,
+} from '../types/genealogy';
 import {
   buildFamilyGraph,
   computeForceLayout,
@@ -26,19 +37,28 @@ import {
   normalizeReligion,
   normalizeSurname,
 } from '../utils/familyGraph';
+import {formatLifeYears, hasKnownYear} from '../utils/eventIcons';
 
 interface FamilyTreeViewProps {
   people: Person[];
   activePersonIds: string[];
+  treePersonIds: string[];
+  onChangeTreePeople: (personIds: string[]) => void;
   onTogglePerson: (personId: string) => void;
   onAddPeople?: (personIds: string[]) => void;
   onInspectPerson: (personId: string) => void;
   onShowInAtlas: (personIds: string[]) => void;
+  stories?: Story[];
+  onSaveTreeToStory?: (storyId: string, personIds: string[]) => void;
+  treePrefs?: TreeViewPrefs;
+  onChangeTreePrefs?: (next: TreeViewPrefs) => void;
+  embeddedInStory?: {
+    storyTitle: string;
+    onEditInTreeTab: () => void;
+  };
+  dossierKeys?: Set<string>;
+  onOpenDossier?: (target: DossierTarget) => void;
 }
-
-type TreeLayoutMode = 'generations' | 'radial' | 'force';
-type TreeColorMode = 'surname' | 'religion' | 'branch' | 'generation';
-type TreeScopeMode = 'all' | 'selected' | 'path';
 
 const ARCHIVAL_PALETTE = [
   '#1E3A5F', // Deep Navy
@@ -68,6 +88,30 @@ function getBranchLabel(p: Person): string {
   return p.branch?.trim() || normalizeSurname(p);
 }
 
+function getStackedNameLines(p: Person): string[] {
+  const surname = normalizeSurname(p);
+  const rawGiven = (p.givenName || '').trim();
+  const givenParts = rawGiven ? rawGiven.split(/\s+/).filter(Boolean) : [];
+  if (givenParts.length === 0) {
+    const fallback = (p.fullName || '').trim().split(/\s+/).filter(Boolean);
+    return fallback.length > 0 ? fallback : [surname];
+  }
+  const last = givenParts[givenParts.length - 1];
+  if (surname && surname !== 'Unknown' && last.toLowerCase() !== surname.toLowerCase()) {
+    return [...givenParts, surname];
+  }
+  return givenParts;
+}
+
+function getLifeYearsLabel(p: Person): string {
+  const hasBirth = Boolean(p.birthYear && p.birthYear > 1000 && p.birthYear < 2100);
+  const hasDeath = Boolean(p.deathYear && p.deathYear > 1000 && p.deathYear < 2100);
+  if (hasBirth && hasDeath) return `${p.birthYear}–${p.deathYear}`;
+  if (hasBirth) return `${p.birthYear}`;
+  if (hasDeath) return `?–${p.deathYear}`;
+  return '';
+}
+
 function countAllDescendants(
   rootId: string,
   peopleById: Map<string, Person>
@@ -92,30 +136,114 @@ function countAllDescendants(
 export function FamilyTreeView({
   people,
   activePersonIds,
+  treePersonIds,
+  onChangeTreePeople,
   onTogglePerson,
   onAddPeople,
   onInspectPerson,
   onShowInAtlas,
+  stories = [],
+  onSaveTreeToStory,
+  treePrefs,
+  onChangeTreePrefs,
+  embeddedInStory,
+  dossierKeys,
+  onOpenDossier,
 }: FamilyTreeViewProps) {
-  const [layoutMode, setLayoutMode] = useState<TreeLayoutMode>(() =>
-    people.length > 35 ? 'radial' : 'generations'
+  const isEmbedded = Boolean(embeddedInStory);
+  const [localLayoutMode, setLocalLayoutMode] = useState<TreeLayoutMode>(
+    treePrefs?.layoutMode || 'generations'
   );
-  const [colorMode, setColorMode] = useState<TreeColorMode>('surname');
-  const [scopeMode, setScopeMode] = useState<TreeScopeMode>('all');
+  const [localColorMode, setLocalColorMode] = useState<TreeColorMode>(
+    treePrefs?.colorMode || 'surname'
+  );
+  const [localScopeMode, setLocalScopeMode] = useState<TreeScopeMode>(() =>
+    isEmbedded
+      ? 'selected'
+      : treePrefs?.scopeMode || (treePersonIds.length > 0 ? 'selected' : 'all')
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [pinnedGroup, setPinnedGroup] = useState<string | null>(null);
   const [highlightMixedOnly, setHighlightMixedOnly] = useState(false);
-  const [lensEnabled, setLensEnabled] = useState(true);
+  const [localLensEnabled, setLocalLensEnabled] = useState(
+    treePrefs?.lensEnabled ?? true
+  );
 
-  // Shared People picker popover (synced with Timeline & Atlas activePersonIds)
+  // Tree People picker popover (edits decoupled treePersonIds cohort)
   const [showPeoplePicker, setShowPeoplePicker] = useState(false);
   const [peopleSearch, setPeopleSearch] = useState('');
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const pickerInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Branch editing state: auto-include descendants in Timeline scope, allow
-  // collapsing/expanding descendants at any person, and extending upward to parents.
-  const [includeDescendants, setIncludeDescendants] = useState(true);
+  // "Save to story" dropdown menu
+  const [showStorySaveMenu, setShowStorySaveMenu] = useState(false);
+  const storyMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Floating "+ add children / spouse" chooser popover anchored to a tree node
+  const [childMenu, setChildMenu] = useState<{
+    personId: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const childMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Branch editing state: default OFF so Tree list displays the exact edited cohort.
+  // Clicking + below a person adds a single layer (all children or chosen child).
+  const [localIncludeDescendants, setLocalIncludeDescendants] = useState(
+    isEmbedded ? false : (treePrefs?.includeDescendants ?? false)
+  );
+
+  const isControlledPrefs = Boolean(!isEmbedded && treePrefs && onChangeTreePrefs);
+  const layoutMode: TreeLayoutMode = isControlledPrefs
+    ? treePrefs!.layoutMode
+    : localLayoutMode;
+  const colorMode: TreeColorMode = isControlledPrefs
+    ? treePrefs!.colorMode
+    : localColorMode;
+  const scopeMode: TreeScopeMode = isEmbedded
+    ? 'selected'
+    : isControlledPrefs
+    ? treePrefs!.scopeMode
+    : localScopeMode;
+  const lensEnabled: boolean = isControlledPrefs
+    ? treePrefs!.lensEnabled
+    : localLensEnabled;
+  const includeDescendants: boolean = isEmbedded
+    ? false
+    : isControlledPrefs
+    ? treePrefs!.includeDescendants
+    : localIncludeDescendants;
+
+  const updateTreePref = <K extends keyof TreeViewPrefs>(
+    key: K,
+    value: TreeViewPrefs[K]
+  ) => {
+    if (isControlledPrefs && treePrefs && onChangeTreePrefs) {
+      onChangeTreePrefs({...treePrefs, [key]: value});
+    }
+  };
+  const setLayoutMode = (next: TreeLayoutMode) => {
+    setLocalLayoutMode(next);
+    updateTreePref('layoutMode', next);
+  };
+  const setColorMode = (next: TreeColorMode) => {
+    setLocalColorMode(next);
+    updateTreePref('colorMode', next);
+  };
+  const setScopeMode = (next: TreeScopeMode) => {
+    setLocalScopeMode(next);
+    updateTreePref('scopeMode', next);
+  };
+  const setLensEnabled = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(lensEnabled) : next;
+    setLocalLensEnabled(resolved);
+    updateTreePref('lensEnabled', resolved);
+  };
+  const setIncludeDescendants = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(includeDescendants) : next;
+    setLocalIncludeDescendants(resolved);
+    updateTreePref('includeDescendants', resolved);
+  };
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [extraAncestorIds, setExtraAncestorIds] = useState<Set<string>>(() => new Set());
   const [forceExpandIds, setForceExpandIds] = useState<Set<string>>(() => new Set());
@@ -179,6 +307,44 @@ export function FamilyTreeView({
     };
   }, [showPeoplePicker]);
 
+  // Close Save to story menu on outside click or Escape
+  useEffect(() => {
+    if (!showStorySaveMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (storyMenuRef.current && !storyMenuRef.current.contains(e.target as Node)) {
+        setShowStorySaveMenu(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowStorySaveMenu(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [showStorySaveMenu]);
+
+  // Close floating node child/spouse chooser popover on outside click or Escape
+  useEffect(() => {
+    if (!childMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (childMenuRef.current && !childMenuRef.current.contains(e.target as Node)) {
+        setChildMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setChildMenu(null);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [childMenu]);
+
   const sortedPeople = useMemo(
     () =>
       [...people].sort((a, b) =>
@@ -188,10 +354,16 @@ export function FamilyTreeView({
   );
 
   const activeSet = useMemo(() => new Set(activePersonIds), [activePersonIds]);
+  const treeSet = useMemo(() => new Set(treePersonIds), [treePersonIds]);
 
   const activePeopleCount = useMemo(
     () => people.reduce((acc, p) => acc + (activeSet.has(p.id) ? 1 : 0), 0),
     [people, activeSet]
+  );
+
+  const treePeopleCount = useMemo(
+    () => people.reduce((acc, p) => acc + (treeSet.has(p.id) ? 1 : 0), 0),
+    [people, treeSet]
   );
 
   const filteredPeoplePicker = useMemo(() => {
@@ -202,7 +374,7 @@ export function FamilyTreeView({
         p.fullName.toLowerCase().includes(q) ||
         normalizeSurname(p).toLowerCase().includes(q) ||
         (p.branch || '').toLowerCase().includes(q) ||
-        String(p.birthYear).includes(q) ||
+        (hasKnownYear(p.birthYear) && String(p.birthYear).includes(q)) ||
         p.id.toLowerCase().includes(q)
     );
   }, [sortedPeople, peopleSearch]);
@@ -244,14 +416,20 @@ export function FamilyTreeView({
     };
 
     if (scopeMode === 'selected') {
+      // Exact-cohort mode (default): show strictly treePersonIds (no auto-pulled spouses/descendants)
+      if (!includeDescendants || isEmbedded) {
+        const exactIds = new Set(treePersonIds);
+        return people.filter((p) => exactIds.has(p.id));
+      }
+
       const visible = new Set<string>();
       const queue: string[] = [];
 
-      // Seed from shared Timeline list
-      for (const id of activePersonIds) {
+      // Seed from decoupled Tree list
+      for (const id of treePersonIds) {
         if (!byId.has(id)) continue;
         visible.add(id);
-        if (includeDescendants && !collapsedIds.has(id)) {
+        if (!collapsedIds.has(id)) {
           queue.push(id);
         }
       }
@@ -283,14 +461,12 @@ export function FamilyTreeView({
         }
       }
 
-      // Bring in spouses of visible people (except un-expanded spouses of upward-only ancestors
-      // whose own parents might be added directly as a pair anyway) so couples stay joined by union dots
+      // Bring in spouses of visible people so couples stay joined by union dots
       const baseList = Array.from(visible);
       for (const id of baseList) {
         const p = byId.get(id);
         if (!p) continue;
-        // Skip pulling in unrelated spouses for upward-only ancestors who aren't auto-expanded
-        if (extraAncestorIds.has(id) && !activeSet.has(id) && !forceExpandIds.has(id)) {
+        if (extraAncestorIds.has(id) && !treeSet.has(id) && !forceExpandIds.has(id)) {
           continue;
         }
         for (const sid of p.spouseIds) {
@@ -298,8 +474,6 @@ export function FamilyTreeView({
         }
       }
 
-      // If a parent is explicitly collapsed, remove any child that was ONLY a seed or descendant
-      //? Keep explicit Timeline seeds visible unless user toggles them off in People picker.
       return people.filter((p) => visible.has(p.id));
     }
 
@@ -369,8 +543,9 @@ export function FamilyTreeView({
     scopeMode,
     pathResult,
     people,
-    activePersonIds,
-    activeSet,
+    treePersonIds,
+    treeSet,
+    isEmbedded,
     fullGraph.peopleById,
     includeDescendants,
     collapsedIds,
@@ -382,6 +557,58 @@ export function FamilyTreeView({
     () => new Set(visiblePeople.map((p) => p.id)),
     [visiblePeople]
   );
+
+  // Exact tree cohort editors (decoupled from Timeline activePersonIds)
+  const toggleTreePerson = (personId: string) => {
+    if (!fullGraph.peopleById.has(personId)) return;
+    if (treeSet.has(personId)) {
+      onChangeTreePeople(treePersonIds.filter((id) => id !== personId));
+    } else {
+      onChangeTreePeople([...treePersonIds, personId]);
+    }
+  };
+
+  const addTreePeople = (ids: string[]) => {
+    const next = new Set(treePersonIds);
+    for (const id of ids) {
+      if (fullGraph.peopleById.has(id)) next.add(id);
+    }
+    onChangeTreePeople(Array.from(next));
+  };
+
+  const getAllDescendantIds = (rootId: string): string[] => {
+    const visited = new Set<string>([rootId]);
+    const out: string[] = [];
+    const q = [rootId];
+    while (q.length > 0) {
+      const cur = q.shift()!;
+      const p = fullGraph.peopleById.get(cur);
+      if (!p) continue;
+      for (const cid of p.childIds) {
+        if (!fullGraph.peopleById.has(cid) || visited.has(cid)) continue;
+        visited.add(cid);
+        out.push(cid);
+        q.push(cid);
+      }
+    }
+    return out;
+  };
+
+  const removeTreeDescendants = (personId: string) => {
+    const descSet = new Set(getAllDescendantIds(personId));
+    if (descSet.size === 0) return;
+    onChangeTreePeople(treePersonIds.filter((id) => !descSet.has(id)));
+  };
+
+  const handleLoadFromTimeline = () => {
+    const next = activePersonIds.filter((id) => fullGraph.peopleById.has(id));
+    onChangeTreePeople(next);
+    setIncludeDescendants(false);
+    setCollapsedIds(new Set());
+    setExtraAncestorIds(new Set());
+    setForceExpandIds(new Set());
+    setChildMenu(null);
+  };
 
   // Branch editing handlers
   const hasBranchEdits =
@@ -409,24 +636,50 @@ export function FamilyTreeView({
     );
   };
 
+  const isExactCohortEdit = scopeMode === 'selected' && !includeDescendants && !isEmbedded;
+
   const handleExtendParents = (personId: string) => {
     const hiddenParents = getHiddenParentIds(personId);
     if (hiddenParents.length === 0) return;
+    if (isExactCohortEdit) {
+      addTreePeople(hiddenParents);
+      return;
+    }
     setExtraAncestorIds((prev) => {
       const next = new Set(prev);
       for (const pid of hiddenParents) next.add(pid);
       return next;
     });
-    // Also ensure if any parent was previously collapsed? No, leave collapsed alone so
-    // extending upward shows just the parents without dumping siblings unless toggled.
+  };
+
+  const openChildMenuForNode = (personId: string, target: Element) => {
+    const rect = target.getBoundingClientRect();
+    const menuW = 286;
+    const estH = 320;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1200;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const left = Math.max(12, Math.min(vw - menuW - 12, rect.left + rect.width / 2 - menuW / 2));
+    const spaceBelow = vh - rect.bottom;
+    const top =
+      spaceBelow >= estH + 12 || rect.top < estH
+        ? Math.min(vh - 140, rect.bottom + 8)
+        : Math.max(12, rect.top - estH - 8);
+    setChildMenu((cur) => (cur?.personId === personId ? null : {personId, top, left}));
   };
 
   const handleToggleDescendants = (personId: string) => {
     const hiddenChildren = getHiddenChildIds(personId);
-    const isCollapsed = collapsedIds.has(personId);
+    if (isExactCohortEdit) {
+      if (hiddenChildren.length > 0) {
+        addTreePeople(hiddenChildren);
+      } else {
+        removeTreeDescendants(personId);
+      }
+      return;
+    }
 
+    const isCollapsed = collapsedIds.has(personId);
     if (isCollapsed || hiddenChildren.length > 0) {
-      // Expand descendants of this person
       setCollapsedIds((prev) => {
         if (!prev.has(personId)) return prev;
         const next = new Set(prev);
@@ -438,9 +691,7 @@ export function FamilyTreeView({
         next.add(personId);
         return next;
       });
-      // If user clicked expand while "Include descendants" checkbox was off, forceExpand handles this node cleanly
     } else {
-      // Collapse descendants of this person
       setCollapsedIds((prev) => {
         const next = new Set(prev);
         next.add(personId);
@@ -467,8 +718,11 @@ export function FamilyTreeView({
     return computeGenerationLayout(visiblePeople, fullGraph, isCompact);
   }, [layoutMode, visiblePeople, fullGraph, isCompact]);
 
-  // Fit graph nicely inside viewport whenever layout mode, scope, or dataset changes
-  const fitToView = () => {
+  // Fit graph nicely inside viewport.
+  // On automatic updates in Top-down mode, keep zoom readable (>= 0.82) so users can
+  // read every name comfortably and pan/scroll to explore wider or deeper branches.
+  // Clicking the explicit Fit button passes forceFitAll=true to view the whole graph.
+  const fitToView = (forceFitAll = false) => {
     const el = canvasWrapRef.current;
     if (!el || visiblePeople.length === 0) return;
     const vw = el.clientWidth;
@@ -477,22 +731,29 @@ export function FamilyTreeView({
     const pad = 48;
     const kx = (vw - pad * 2) / Math.max(1, layout.width);
     const ky = (vh - pad * 2) / Math.max(1, layout.height);
-    const nextK = Math.max(0.18, Math.min(1.65, Math.min(kx, ky)));
-    const nextX = (vw - layout.width * nextK) / 2;
-    const nextY = (vh - layout.height * nextK) / 2;
-    setTransform({x: nextX, y: nextY, k: nextK});
+    const rawFit = Math.min(kx, ky);
+    const minAutoK = !forceFitAll && layoutMode === 'generations' ? 0.82 : 0.18;
+    const nextK = Math.max(minAutoK, Math.min(1.35, rawFit));
+    const scaledW = layout.width * nextK;
+    const scaledH = layout.height * nextK;
+    const nextX = (vw - scaledW) / 2;
+    const nextY = scaledH <= vh ? (vh - scaledH) / 2 : 24;
+    if (Number.isFinite(nextX) && Number.isFinite(nextY) && Number.isFinite(nextK)) {
+      setTransform({x: nextX, y: nextY, k: nextK});
+    }
   };
 
   useEffect(() => {
-    const id = window.requestAnimationFrame(fitToView);
+    const id = window.requestAnimationFrame(() => fitToView(isEmbedded));
     return () => window.cancelAnimationFrame(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     layoutMode,
     scopeMode,
     visiblePeople.length,
-    activePersonIds.length,
+    treePersonIds.length,
     includeDescendants,
+    isEmbedded,
     startPersonId,
     endPersonId,
     includeAlternatePaths,
@@ -577,7 +838,7 @@ export function FamilyTreeView({
         p.fullName.toLowerCase().includes(q) ||
         normalizeSurname(p).toLowerCase().includes(q) ||
         (p.religion || '').toLowerCase().includes(q) ||
-        String(p.birthYear).includes(q)
+        (hasKnownYear(p.birthYear) && String(p.birthYear).includes(q))
       ) {
         s.add(p.id);
       }
@@ -607,22 +868,41 @@ export function FamilyTreeView({
     return true;
   };
 
-  // Visible unions & single-parent edges
-  const visibleUnions = useMemo(
-    () =>
-      fullGraph.unions.filter(
-        (u) => visibleIds.has(u.spouseA) && visibleIds.has(u.spouseB)
-      ),
-    [fullGraph.unions, visibleIds]
-  );
-
-  const visibleSingleEdges = useMemo(
-    () =>
-      fullGraph.singleParentEdges.filter(
-        (e) => visibleIds.has(e.parentId) && visibleIds.has(e.childId)
-      ),
-    [fullGraph.singleParentEdges, visibleIds]
-  );
+  // Visible unions & single-parent edges.
+  // Always draw a direct parent->child line when both parent and child are visible
+  // even if the other spouse isn't in the current Tree/Story cohort.
+  const {visibleUnions, visibleSingleEdges} = useMemo(() => {
+    const unions = fullGraph.unions.filter(
+      (u) => visibleIds.has(u.spouseA) && visibleIds.has(u.spouseB)
+    );
+    const coveredParentsByChild = new Map<string, Set<string>>();
+    for (const u of unions) {
+      for (const cid of u.childIds) {
+        if (!visibleIds.has(cid)) continue;
+        let ps = coveredParentsByChild.get(cid);
+        if (!ps) {
+          ps = new Set<string>();
+          coveredParentsByChild.set(cid, ps);
+        }
+        ps.add(u.spouseA);
+        ps.add(u.spouseB);
+      }
+    }
+    const singles: Array<{parentId: string; childId: string}> = [];
+    const seen = new Set<string>();
+    for (const p of visiblePeople) {
+      const covered = coveredParentsByChild.get(p.id);
+      for (const pid of p.parentIds) {
+        if (!visibleIds.has(pid)) continue;
+        if (covered?.has(pid)) continue;
+        const key = `${pid}->${p.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        singles.push({parentId: pid, childId: p.id});
+      }
+    }
+    return {visibleUnions: unions, visibleSingleEdges: singles};
+  }, [fullGraph.unions, visibleIds, visiblePeople]);
 
   const panToPerson = (personId: string) => {
     const pt = layout.personPos.get(personId);
@@ -699,8 +979,8 @@ export function FamilyTreeView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visiblePeople, hasFilterHighlight, pinnedGroup, highlightMixedOnly, searchMatches, colorMode]);
 
-  const showNodeLabels = transform.k >= (isCompact ? 0.8 : 0.45);
-  const nodeRadius = isCompact ? 8 : 13;
+  const showNodeLabels = transform.k >= (isCompact ? 0.52 : 0.36);
+  const nodeRadius = isCompact ? 10 : 13;
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-[#F7F6F2] overflow-hidden">
@@ -708,45 +988,54 @@ export function FamilyTreeView({
       <div className="shrink-0 bg-white border-b border-[#E4E1D9] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
         {/* Left: Scope + Layout */}
         <div className="flex items-center gap-2 flex-wrap">
-          <div className="flex items-center p-0.5 bg-[#EAE7DF] rounded-md">
-            <button
-              type="button"
-              onClick={() => setScopeMode('all')}
-              className={`px-2.5 py-1 rounded text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
-                scopeMode === 'all'
-                  ? 'bg-white text-[#1B1E23] shadow-xs'
-                  : 'text-[#5C616B] hover:text-[#1B1E23]'
-              }`}
-            >
-              <Network className="w-3.5 h-3.5" />
-              <span>Everyone ({people.length})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setScopeMode('selected')}
-              className={`px-2.5 py-1 rounded text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
-                scopeMode === 'selected'
-                  ? 'bg-white text-[#1E3A5F] shadow-xs'
-                  : 'text-[#5C616B] hover:text-[#1B1E23]'
-              }`}
-              title="Show the same list of people currently on the Timeline and Atlas"
-            >
-              <Users className="w-3.5 h-3.5" />
-              <span>Timeline ({activePeopleCount})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setScopeMode('path')}
-              className={`px-2.5 py-1 rounded text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
-                scopeMode === 'path'
-                  ? 'bg-white text-[#1E3A5F] shadow-xs'
-                  : 'text-[#5C616B] hover:text-[#1B1E23]'
-              }`}
-            >
-              <Route className="w-3.5 h-3.5" />
-              <span>Connect two</span>
-            </button>
-          </div>
+          {isEmbedded ? (
+            <div className="flex items-center gap-2 pr-1">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1E3A5F]">
+                <GitBranch className="w-3.5 h-3.5" />
+                <span>{visiblePeople.length} people in story tree</span>
+              </span>
+            </div>
+          ) : (
+            <div className="flex items-center p-0.5 bg-[#EAE7DF] rounded-md">
+              <button
+                type="button"
+                onClick={() => setScopeMode('all')}
+                className={`px-2.5 py-1 rounded text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
+                  scopeMode === 'all'
+                    ? 'bg-white text-[#1B1E23] shadow-xs'
+                    : 'text-[#5C616B] hover:text-[#1B1E23]'
+                }`}
+              >
+                <Network className="w-3.5 h-3.5" />
+                <span>Everyone ({people.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setScopeMode('selected')}
+                className={`px-2.5 py-1 rounded text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
+                  scopeMode === 'selected'
+                    ? 'bg-white text-[#1E3A5F] shadow-xs'
+                    : 'text-[#5C616B] hover:text-[#1B1E23]'
+                }`}
+                title="Show your custom Tree list (decoupled from the Timeline)"
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Tree list ({treePeopleCount})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setScopeMode('path')}
+                className={`px-2.5 py-1 rounded text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
+                  scopeMode === 'path'
+                    ? 'bg-white text-[#1E3A5F] shadow-xs'
+                    : 'text-[#5C616B] hover:text-[#1B1E23]'
+                }`}
+              >
+                <Route className="w-3.5 h-3.5" />
+                <span>Connect two</span>
+              </button>
+            </div>
+          )}
 
           <div className="flex items-center p-0.5 bg-[#EAE7DF] rounded-md">
             <button
@@ -834,106 +1123,120 @@ export function FamilyTreeView({
             )}
           </div>
 
-          {/* Shared People picker popover synced with Timeline */}
-          <div ref={pickerRef} className="relative">
-            <button
-              type="button"
-              onClick={() => setShowPeoplePicker((v) => !v)}
-              className={`h-7 px-2.5 rounded border text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
-                showPeoplePicker || scopeMode === 'selected'
-                  ? 'bg-[#EEF2F6] border-[#C6D2E0] text-[#1E3A5F]'
-                  : 'bg-white border-[#D8D4C9] text-[#1B1E23] hover:bg-[#FAF9F5]'
-              }`}
-              title="Add or remove people from the shared Timeline & Tree list"
-            >
-              <UserPlus className="w-3.5 h-3.5 text-[#1E3A5F]" />
-              <span>People ({activePeopleCount})</span>
-            </button>
+          {/* Decoupled Tree People picker popover */}
+          {!isEmbedded && (
+            <div ref={pickerRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setShowPeoplePicker((v) => !v)}
+                className={`h-7 px-2.5 rounded border text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                  showPeoplePicker || scopeMode === 'selected'
+                    ? 'bg-[#EEF2F6] border-[#C6D2E0] text-[#1E3A5F]'
+                    : 'bg-white border-[#D8D4C9] text-[#1B1E23] hover:bg-[#FAF9F5]'
+                }`}
+                title="Add or remove people in the Tree list (independent of the Timeline)"
+              >
+                <UserPlus className="w-3.5 h-3.5 text-[#1E3A5F]" />
+                <span>People ({treePeopleCount})</span>
+              </button>
 
-            {showPeoplePicker && (
-              <div className="absolute right-0 top-8 z-40 w-72 bg-white border border-[#D8D4C9] rounded-lg shadow-xl p-3 space-y-2.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-[#1B1E23]">
-                    Shared Timeline list
-                  </span>
-                  {scopeMode !== 'selected' && activePeopleCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setScopeMode('selected')}
-                      className="text-[11px] text-[#1E3A5F] hover:underline cursor-pointer"
-                    >
-                      Show list only
-                    </button>
-                  )}
-                </div>
-
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-[#8A8F99] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    ref={pickerInputRef}
-                    type="text"
-                    value={peopleSearch}
-                    onChange={(e) => setPeopleSearch(e.target.value)}
-                    placeholder="Search name, surname, year…"
-                    className="w-full h-8 pl-8 pr-7 bg-[#FAF9F5] border border-[#D8D4C9] rounded-md text-xs text-[#1B1E23] placeholder:text-[#8A8F99] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#1E3A5F]"
-                  />
-                  {peopleSearch && (
-                    <button
-                      type="button"
-                      onClick={() => setPeopleSearch('')}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-[#8A8F99] hover:text-[#1B1E23] cursor-pointer"
-                      aria-label="Clear people search"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  )}
-                </div>
-
-                <div className="max-h-60 overflow-y-auto space-y-0.5 pr-0.5">
-                  {filteredPeoplePicker.length === 0 ? (
-                    <p className="py-4 text-center text-[11px] text-[#5C616B]">
-                      No people match “{peopleSearch}”.
-                    </p>
-                  ) : (
-                    filteredPeoplePicker.map((p) => {
-                      const active = activeSet.has(p.id);
-                      const c = colorOfPerson(p);
-                      return (
-                        <label
-                          key={p.id}
-                          className={`flex items-center justify-between gap-2 py-1.5 px-1.5 rounded cursor-pointer ${
-                            active ? 'bg-[#F0F4F8]' : 'hover:bg-[#FAF9F5]'
-                          }`}
+              {showPeoplePicker && (
+                <div className="absolute right-0 top-8 z-40 w-72 bg-white border border-[#D8D4C9] rounded-lg shadow-xl p-3 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#1B1E23]">
+                      Tree list ({treePeopleCount})
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {activePeopleCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleLoadFromTimeline}
+                          className="text-[11px] text-[#1E3A5F] hover:underline cursor-pointer"
+                          title="Replace Tree list with current Timeline people"
                         >
-                          <span className="flex items-center gap-2 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={active}
-                              onChange={() => {
-                                onTogglePerson(p.id);
-                                if (scopeMode !== 'selected') setScopeMode('selected');
-                              }}
-                              className="accent-[#1E3A5F] cursor-pointer shrink-0"
-                            />
-                            <span
-                              className="w-2 h-2 rounded-full shrink-0"
-                              style={{backgroundColor: c}}
-                            />
-                            <span className="min-w-0 truncate text-[#1B1E23]">
-                              {p.fullName}
+                          Use Timeline ({activePeopleCount})
+                        </button>
+                      )}
+                      {treePeopleCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onChangeTreePeople([])}
+                          className="text-[11px] text-[#8C3B3B] hover:underline cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-[#8A8F99] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      ref={pickerInputRef}
+                      type="text"
+                      value={peopleSearch}
+                      onChange={(e) => setPeopleSearch(e.target.value)}
+                      placeholder="Search name, surname, year…"
+                      className="w-full h-8 pl-8 pr-7 bg-[#FAF9F5] border border-[#D8D4C9] rounded-md text-xs text-[#1B1E23] placeholder:text-[#8A8F99] focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#1E3A5F]"
+                    />
+                    {peopleSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setPeopleSearch('')}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-[#8A8F99] hover:text-[#1B1E23] cursor-pointer"
+                        aria-label="Clear people search"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="max-h-60 overflow-y-auto space-y-0.5 pr-0.5">
+                    {filteredPeoplePicker.length === 0 ? (
+                      <p className="py-4 text-center text-[11px] text-[#5C616B]">
+                        No people match “{peopleSearch}”.
+                      </p>
+                    ) : (
+                      filteredPeoplePicker.map((p) => {
+                        const active = treeSet.has(p.id);
+                        const c = colorOfPerson(p);
+                        return (
+                          <label
+                            key={p.id}
+                            className={`flex items-center justify-between gap-2 py-1.5 px-1.5 rounded cursor-pointer ${
+                              active ? 'bg-[#F0F4F8]' : 'hover:bg-[#FAF9F5]'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={active}
+                                onChange={() => {
+                                  toggleTreePerson(p.id);
+                                  if (scopeMode !== 'selected') setScopeMode('selected');
+                                }}
+                                className="accent-[#1E3A5F] cursor-pointer shrink-0"
+                              />
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{backgroundColor: c}}
+                              />
+                              <span className="min-w-0 truncate text-[#1B1E23]">
+                                {p.fullName}
+                              </span>
                             </span>
-                          </span>
-                          <span className="text-[10px] font-mono-nums text-[#8A8F99] shrink-0">
-                            {p.birthYear}
-                          </span>
-                        </label>
-                      );
-                    })
-                  )}
+                            <span className="text-[10px] font-mono-nums text-[#8A8F99] shrink-0">
+                              {hasKnownYear(p.birthYear) ? p.birthYear : ''}
+                            </span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          )}
 
           <button
             type="button"
@@ -949,7 +1252,19 @@ export function FamilyTreeView({
             <span>Lens</span>
           </button>
 
-          {peopleMatchingHighlight.length > 0 && (
+          {isEmbedded && embeddedInStory && (
+            <button
+              type="button"
+              onClick={embeddedInStory.onEditInTreeTab}
+              className="h-7 px-2.5 rounded border border-[#1E3A5F] bg-[#1E3A5F] hover:bg-[#162C49] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              title="Open these story people in the Tree tab to add or remove branches"
+            >
+              <GitBranch className="w-3.5 h-3.5" />
+              <span>Edit in Tree tab</span>
+            </button>
+          )}
+
+          {!isEmbedded && peopleMatchingHighlight.length > 0 && (
             <button
               type="button"
               onClick={() =>
@@ -970,11 +1285,12 @@ export function FamilyTreeView({
         </div>
       </div>
 
-      {/* Timeline branch control strip */}
-      {scopeMode === 'selected' && (
+      {/* Tree cohort control strip */}
+      {!isEmbedded && scopeMode === 'selected' && (
         <div className="shrink-0 bg-[#FAF9F5] border-b border-[#E4E1D9] px-4 py-1.5 flex flex-wrap items-center gap-3 text-xs">
           <span className="font-mono-nums text-[#5C616B]">
-            {activePeopleCount} from Timeline → <strong className="text-[#1B1E23]">{visiblePeople.length}</strong> shown
+            <strong className="text-[#1B1E23]">{visiblePeople.length}</strong>{' '}
+            {visiblePeople.length === 1 ? 'person' : 'people'} in tree
           </span>
           <label className="inline-flex items-center gap-1.5 text-[#1B1E23] cursor-pointer">
             <input
@@ -983,20 +1299,88 @@ export function FamilyTreeView({
               onChange={(e) => setIncludeDescendants(e.target.checked)}
               className="accent-[#1E3A5F]"
             />
-            <span>Include descendants</span>
+            <span>Auto-show all descendants</span>
           </label>
-          <span className="text-[#8A8F99] hidden sm:inline">
-            Click <strong>+</strong> above a person for parents, <strong>−</strong> / <strong>+</strong> below for descendants.
+          <span className="text-[#8A8F99] hidden lg:inline">
+            {includeDescendants
+              ? 'Click + above for parents, − / + below to hide or show descendants.'
+              : 'Click + above for parents, + below to add children (all or one by one) or spouses.'}
           </span>
-          {hasBranchEdits && (
-            <button
-              type="button"
-              onClick={resetBranchEdits}
-              className="ml-auto h-6 px-2 rounded border border-[#D8D4C9] bg-white hover:bg-[#EEF2F6] text-[#1E3A5F] text-[11px] font-medium cursor-pointer"
-            >
-              Reset branch edits
-            </button>
-          )}
+          <div className="ml-auto flex items-center gap-2">
+            {activePeopleCount > 0 && (
+              <button
+                type="button"
+                onClick={handleLoadFromTimeline}
+                className="h-6 px-2 rounded border border-[#D8D4C9] bg-white hover:bg-[#EEF2F6] text-[#1E3A5F] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                title="Reset the Tree list to match the people currently on the Timeline"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Reset to Timeline ({activePeopleCount})</span>
+              </button>
+            )}
+            {stories.length > 0 && onSaveTreeToStory && (
+              <div ref={storyMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowStorySaveMenu((v) => !v)}
+                  className="h-6 px-2.5 rounded border border-[#1E3A5F] bg-[#1E3A5F] hover:bg-[#162C49] text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  title="Save these exact people as a story's Family Tree view"
+                >
+                  <BookOpen className="w-3 h-3" />
+                  <span>Save to story</span>
+                </button>
+                {showStorySaveMenu && (
+                  <div className="absolute right-0 top-7 z-40 w-64 bg-white border border-[#D8D4C9] rounded-lg shadow-xl p-2 space-y-1 text-xs">
+                    <div className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wide text-[#8A8F99] border-b border-[#EFECE5]">
+                      Save {visiblePeople.length} tree people to…
+                    </div>
+                    <div className="max-h-52 overflow-y-auto space-y-0.5">
+                      {stories.map((st) => {
+                        const targetIds = visiblePeople.map((p) => p.id);
+                        const savedIds = st.treePersonIds || [];
+                        const isSame =
+                          savedIds.length === targetIds.length &&
+                          targetIds.every((id) => savedIds.includes(id));
+                        return (
+                          <button
+                            key={st.id}
+                            type="button"
+                            onClick={() => {
+                              onSaveTreeToStory(st.id, targetIds);
+                              setShowStorySaveMenu(false);
+                            }}
+                            className="w-full px-2 py-1.5 rounded hover:bg-[#EEF2F6] text-left flex items-center justify-between gap-2 cursor-pointer"
+                          >
+                            <span className="min-w-0 truncate font-medium text-[#1B1E23]">
+                              {st.title}
+                            </span>
+                            <span className="text-[10px] font-mono-nums text-[#5C616B] shrink-0 inline-flex items-center gap-1">
+                              {isSame ? (
+                                <Check className="w-3 h-3 text-[#2B6247]" />
+                              ) : savedIds.length > 0 ? (
+                                `${savedIds.length}`
+                              ) : (
+                                '—'
+                              )}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+            {hasBranchEdits && (
+              <button
+                type="button"
+                onClick={resetBranchEdits}
+                className="h-6 px-2 rounded border border-[#D8D4C9] bg-white hover:bg-[#EEF2F6] text-[#1E3A5F] text-[11px] font-medium cursor-pointer"
+              >
+                Reset branch edits
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1028,7 +1412,8 @@ export function FamilyTreeView({
             >
               {sortedPeople.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.fullName} ({p.birthYear})
+                  {p.fullName}
+                  {hasKnownYear(p.birthYear) ? ` (${p.birthYear})` : ''}
                 </option>
               ))}
             </select>
@@ -1045,7 +1430,8 @@ export function FamilyTreeView({
             >
               {sortedPeople.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.fullName} ({p.birthYear})
+                  {p.fullName}
+                  {hasKnownYear(p.birthYear) ? ` (${p.birthYear})` : ''}
                 </option>
               ))}
             </select>
@@ -1142,6 +1528,37 @@ export function FamilyTreeView({
           ) : (
             <svg className="w-full h-full block">
               <g transform={`translate(${transform.x},${transform.y}) scale(${transform.k})`}>
+                {/* Horizontal era guide lines for Top-down time alignment */}
+                {layoutMode === 'generations' && layout.rowBands && layout.rowBands.length > 0 && (
+                  <g className="pointer-events-none">
+                    {layout.rowBands.map((band, idx) => (
+                      <g key={`rowband-${idx}`}>
+                        <line
+                          x1={16}
+                          y1={band.y}
+                          x2={layout.width - 24}
+                          y2={band.y}
+                          stroke={band.hasPeople ? '#E0DBD0' : '#EAE6DC'}
+                          strokeWidth={1}
+                          strokeDasharray="4 6"
+                        />
+                        {band.label && (
+                          <text
+                            x={20}
+                            y={band.y - 6}
+                            fontSize={10}
+                            fontWeight={band.hasPeople ? 600 : 400}
+                            fill={band.hasPeople ? '#7A7263' : '#A9A294'}
+                            className="font-mono-nums"
+                          >
+                            {band.label}
+                          </text>
+                        )}
+                      </g>
+                    ))}
+                  </g>
+                )}
+
                 {/* Concentric rings for Circular top-down and Cluster web */}
                 {(layoutMode === 'force' || layoutMode === 'radial') && layout.center && layout.rings && (
                   <g className="pointer-events-none">
@@ -1241,12 +1658,14 @@ export function FamilyTreeView({
                   );
                   const isFocusEdge =
                     activeFocusId === edge.parentId || activeFocusId === edge.childId;
+                  const edgeParent = fullGraph.peopleById.get(edge.parentId);
+                  const edgeChild = fullGraph.peopleById.get(edge.childId);
                   const dim =
                     (activeFocusId && !isFocusEdge) ||
                     (hasFilterHighlight &&
                       !isFocusEdge &&
-                      !isPersonHighlighted(fullGraph.peopleById.get(edge.parentId)!) &&
-                      !isPersonHighlighted(fullGraph.peopleById.get(edge.childId)!));
+                      (!edgeParent || !isPersonHighlighted(edgeParent)) &&
+                      (!edgeChild || !isPersonHighlighted(edgeChild)));
                   return (
                     <path
                       key={`sp-${edge.parentId}-${edge.childId}`}
@@ -1297,6 +1716,8 @@ export function FamilyTreeView({
                     : isSpousePath || isUnionFocused
                     ? '#1E3A5F'
                     : '#A59E90';
+                  const spA = fullGraph.peopleById.get(u.spouseA);
+                  const spB = fullGraph.peopleById.get(u.spouseB);
                   const dimSpouse =
                     (activeFocusId &&
                       activeFocusId !== u.spouseA &&
@@ -1305,8 +1726,8 @@ export function FamilyTreeView({
                     (hasFilterHighlight &&
                       !mixedHighlight &&
                       !isUnionFocused &&
-                      !isPersonHighlighted(fullGraph.peopleById.get(u.spouseA)!) &&
-                      !isPersonHighlighted(fullGraph.peopleById.get(u.spouseB)!));
+                      (!spA || !isPersonHighlighted(spA)) &&
+                      (!spB || !isPersonHighlighted(spB)));
 
                   return (
                     <g key={u.id}>
@@ -1341,11 +1762,12 @@ export function FamilyTreeView({
                           activeFocusId === cid ||
                           activeFocusId === u.spouseA ||
                           activeFocusId === u.spouseB;
+                        const childNode = fullGraph.peopleById.get(cid);
                         const dimChild =
                           (activeFocusId && !isChildFocus) ||
                           (hasFilterHighlight &&
                             !isChildFocus &&
-                            !isPersonHighlighted(fullGraph.peopleById.get(cid)!));
+                            (!childNode || !isPersonHighlighted(childNode)));
                         return (
                           <path
                             key={`${u.id}-${cid}`}
@@ -1419,9 +1841,9 @@ export function FamilyTreeView({
                       : nodeRadius;
 
                   const hiddenParentIds =
-                    scopeMode !== 'path' ? getHiddenParentIds(p.id) : [];
+                    !isEmbedded && scopeMode !== 'path' ? getHiddenParentIds(p.id) : [];
                   const hiddenChildIds =
-                    scopeMode !== 'path' ? getHiddenChildIds(p.id) : [];
+                    !isEmbedded && scopeMode !== 'path' ? getHiddenChildIds(p.id) : [];
                   const totalChildrenCount = p.childIds.filter((cid) =>
                     fullGraph.peopleById.has(cid)
                   ).length;
@@ -1430,10 +1852,12 @@ export function FamilyTreeView({
                       ? countAllDescendants(p.id, fullGraph.peopleById)
                       : 0;
                   const hasCollapsedChildren =
+                    !isEmbedded &&
                     scopeMode !== 'path' &&
                     totalChildrenCount > 0 &&
                     (collapsedIds.has(p.id) || hiddenChildIds.length > 0);
                   const showDescendantToggle =
+                    !isEmbedded &&
                     scopeMode !== 'path' &&
                     totalChildrenCount > 0 &&
                     (hasCollapsedChildren || isHovered || isSelected || showNodeLabels);
@@ -1486,6 +1910,14 @@ export function FamilyTreeView({
                           stroke={isStartOrEnd ? '#8A601E' : '#1E3A5F'}
                           strokeWidth={2}
                           strokeDasharray={isStartOrEnd ? '3 2' : undefined}
+                        />
+                      )}
+                      {dossierKeys?.has(`person:${p.id}`) && !isSelected && !isStartOrEnd && (
+                        <circle
+                          r={r + 3.5}
+                          fill="none"
+                          stroke="#B08D57"
+                          strokeWidth={1.75}
                         />
                       )}
                       <circle
@@ -1546,11 +1978,19 @@ export function FamilyTreeView({
                           opacity={hasCollapsedChildren || isHovered || isSelected ? 1 : 0.72}
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleToggleDescendants(p.id);
+                            if (isExactCohortEdit) {
+                              openChildMenuForNode(p.id, e.currentTarget);
+                            } else {
+                              handleToggleDescendants(p.id);
+                            }
                           }}
                         >
                           <title>
-                            {hasCollapsedChildren
+                            {isExactCohortEdit
+                              ? hasCollapsedChildren
+                                ? `Add children of ${p.givenName} (${totalChildrenCount - hiddenChildIds.length}/${totalChildrenCount} shown)`
+                                : `Manage children of ${p.givenName} (${totalChildrenCount} shown)`
+                              : hasCollapsedChildren
                               ? `Show ${descendantCount} ${descendantCount === 1 ? 'descendant' : 'descendants'}`
                               : `Hide ${descendantCount} ${descendantCount === 1 ? 'descendant' : 'descendants'}`}
                           </title>
@@ -1581,41 +2021,60 @@ export function FamilyTreeView({
                         </g>
                       )}
 
-                      {showNodeLabels && (
-                        <text
-                          y={labelOffsetY}
-                          textAnchor="middle"
-                          fontSize={isCompact ? 9 : 11}
-                          fontWeight={isSelected || isHovered || isStartOrEnd ? 600 : 500}
-                          fill="#1B1E23"
-                          className="pointer-events-none"
-                          style={{
-                            paintOrder: 'stroke',
-                            stroke: '#F7F6F2',
-                            strokeWidth: 3,
-                            strokeLinejoin: 'round',
-                          }}
-                        >
-                          {p.givenName} {normalizeSurname(p)}
-                        </text>
-                      )}
-                      {showNodeLabels && !isCompact && (
-                        <text
-                          y={labelOffsetY + 11}
-                          textAnchor="middle"
-                          fontSize={9}
-                          fill="#5C616B"
-                          className="pointer-events-none font-mono-nums"
-                          style={{
-                            paintOrder: 'stroke',
-                            stroke: '#F7F6F2',
-                            strokeWidth: 2.5,
-                          }}
-                        >
-                          {p.birthYear}
-                          {p.deathYear ? `–${p.deathYear}` : ''}
-                        </text>
-                      )}
+                      {showNodeLabels && (() => {
+                        const nameLines = getStackedNameLines(p);
+                        const yearsLabel = getLifeYearsLabel(p);
+                        const fontSize = isCompact ? 10 : 11;
+                        const lineHeight = isCompact ? 11.5 : 13;
+                        const hasSurnameLine =
+                          nameLines.length > 1 &&
+                          nameLines[nameLines.length - 1].toLowerCase() ===
+                            normalizeSurname(p).toLowerCase();
+                        return (
+                          <g className="pointer-events-none">
+                            {nameLines.map((word, idx) => (
+                              <text
+                                key={`${p.id}-ln-${idx}`}
+                                y={labelOffsetY + idx * lineHeight}
+                                textAnchor="middle"
+                                fontSize={fontSize}
+                                fontWeight={
+                                  isSelected || isHovered || isStartOrEnd
+                                    ? 700
+                                    : hasSurnameLine && idx === nameLines.length - 1
+                                    ? 600
+                                    : 500
+                                }
+                                fill="#1B1E23"
+                                style={{
+                                  paintOrder: 'stroke',
+                                  stroke: '#F7F6F2',
+                                  strokeWidth: 3.2,
+                                  strokeLinejoin: 'round',
+                                }}
+                              >
+                                {word}
+                              </text>
+                            ))}
+                            {yearsLabel && (
+                              <text
+                                y={labelOffsetY + nameLines.length * lineHeight - 1}
+                                textAnchor="middle"
+                                fontSize={isCompact ? 9 : 9.5}
+                                fill="#5C616B"
+                                className="font-mono-nums"
+                                style={{
+                                  paintOrder: 'stroke',
+                                  stroke: '#F7F6F2',
+                                  strokeWidth: 2.8,
+                                }}
+                              >
+                                {yearsLabel}
+                              </text>
+                            )}
+                          </g>
+                        );
+                      })()}
                     </g>
                   );
                 })}
@@ -1735,7 +2194,7 @@ export function FamilyTreeView({
             </button>
             <button
               type="button"
-              onClick={fitToView}
+              onClick={() => fitToView(true)}
               className="p-1 rounded hover:bg-[#F7F6F2] text-[#1B1E23] cursor-pointer"
               title="Fit whole tree in view"
               aria-label="Fit to screen"
@@ -1754,7 +2213,11 @@ export function FamilyTreeView({
                   {selectedPerson.fullName}
                 </h3>
                 <p className="font-mono-nums text-[11px] text-[#5C616B] mt-0.5">
-                  {selectedPerson.birthYear}–{selectedPerson.deathYear || 'present'} · Gen{' '}
+                  {formatLifeYears(selectedPerson.birthYear, selectedPerson.deathYear, {
+                    unknownDeath: 'present',
+                    unknownBoth: 'Dates unknown',
+                  })}{' '}
+                  · Gen{' '}
                   {(fullGraph.generations.get(selectedPerson.id) ?? 0) + 1}
                 </p>
               </div>
@@ -1810,6 +2273,24 @@ export function FamilyTreeView({
                 <UserCheck className="w-3.5 h-3.5" />
                 <span>Details</span>
               </button>
+              {onOpenDossier && (
+                <button
+                  type="button"
+                  onClick={() => onOpenDossier({kind: 'person', id: selectedPerson.id})}
+                  className={`col-span-2 h-8 px-2.5 rounded-md border font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                    dossierKeys?.has(`person:${selectedPerson.id}`)
+                      ? 'bg-[#FAF4E8] border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                      : 'bg-white border-[#D8D4C9] text-[#1B1E23] hover:bg-[#FAF9F5]'
+                  }`}
+                >
+                  <BookOpen className="w-3.5 h-3.5 text-[#B08D57]" />
+                  <span>
+                    {dossierKeys?.has(`person:${selectedPerson.id}`)
+                      ? 'Open dossier'
+                      : 'Dossier'}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1830,24 +2311,45 @@ export function FamilyTreeView({
               >
                 Set as End
               </button>
-              <button
-                type="button"
-                onClick={() => onTogglePerson(selectedPerson.id)}
-                className={`col-span-2 h-7 px-2 rounded border text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer ${
-                  activeSet.has(selectedPerson.id)
-                    ? 'bg-[#EEF2F6] border-[#C6D2E0] text-[#1E3A5F]'
-                    : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:bg-[#FAF9F5] hover:text-[#1B1E23]'
-                }`}
-              >
-                <Users className="w-3.5 h-3.5" />
-                <span>
-                  {activeSet.has(selectedPerson.id)
-                    ? 'On Timeline list (click to remove)'
-                    : 'Add to Timeline list'}
-                </span>
-              </button>
-              {(() => {
+              {!isEmbedded && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => toggleTreePerson(selectedPerson.id)}
+                    className={`col-span-2 h-7 px-2 rounded border text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer ${
+                      treeSet.has(selectedPerson.id)
+                        ? 'bg-[#EEF2F6] border-[#C6D2E0] text-[#1E3A5F]'
+                        : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:bg-[#FAF9F5] hover:text-[#1B1E23]'
+                    }`}
+                  >
+                    <GitBranch className="w-3.5 h-3.5" />
+                    <span>
+                      {treeSet.has(selectedPerson.id)
+                        ? 'On Tree list (click to remove)'
+                        : 'Add to Tree list'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onTogglePerson(selectedPerson.id)}
+                    className={`col-span-2 h-7 px-2 rounded border text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer ${
+                      activeSet.has(selectedPerson.id)
+                        ? 'bg-[#FAF9F5] border-[#D8D4C9] text-[#1B1E23]'
+                        : 'bg-white border-[#E4E1D9] text-[#5C616B] hover:bg-[#FAF9F5] hover:text-[#1B1E23]'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                    <span>
+                      {activeSet.has(selectedPerson.id)
+                        ? 'On Timeline (click to remove)'
+                        : 'Also add to Timeline'}
+                    </span>
+                  </button>
+                </>
+              )}
+              {!isEmbedded && (() => {
                 const hiddenParents = getHiddenParentIds(selectedPerson.id);
+                const hiddenChildren = getHiddenChildIds(selectedPerson.id);
                 const totalChildren = selectedPerson.childIds.filter((cid) =>
                   fullGraph.peopleById.has(cid)
                 ).length;
@@ -1857,8 +2359,7 @@ export function FamilyTreeView({
                     : 0;
                 const isCollapsed =
                   totalChildren > 0 &&
-                  (collapsedIds.has(selectedPerson.id) ||
-                    getHiddenChildIds(selectedPerson.id).length > 0);
+                  (collapsedIds.has(selectedPerson.id) || hiddenChildren.length > 0);
                 return (
                   <>
                     {hiddenParents.length > 0 && (
@@ -1867,7 +2368,7 @@ export function FamilyTreeView({
                         onClick={() => handleExtendParents(selectedPerson.id)}
                         className="col-span-2 h-7 px-2 rounded border border-[#C6D2E0] bg-[#EEF2F6] hover:bg-[#DFE7F0] text-[#1E3A5F] text-[11px] font-medium cursor-pointer"
                       >
-                        ↑ Show parents ({hiddenParents.length})
+                        ↑ Add parents ({hiddenParents.length})
                       </button>
                     )}
                     {totalChildren > 0 && (
@@ -1880,7 +2381,11 @@ export function FamilyTreeView({
                             : 'border-[#D8D4C9] bg-[#FAF9F5] hover:bg-[#EFECE5] text-[#5C616B]'
                         }`}
                       >
-                        {isCollapsed
+                        {isExactCohortEdit
+                          ? isCollapsed
+                            ? `↓ Add all children (${hiddenChildren.length})`
+                            : `↓ Remove descendants (${descCount})`
+                          : isCollapsed
                           ? `↓ Show descendants (${descCount})`
                           : `↓ Hide descendants (${descCount})`}
                       </button>
@@ -1888,28 +2393,37 @@ export function FamilyTreeView({
                   </>
                 );
               })()}
-              {onAddPeople && (() => {
+              {!isEmbedded && (() => {
                 const familyMissing = Array.from(
                   new Set([
                     ...selectedPerson.parentIds,
                     ...selectedPerson.spouseIds,
                     ...selectedPerson.childIds,
                   ])
-                ).filter((id) => fullGraph.peopleById.has(id) && !activeSet.has(id));
+                ).filter((id) => fullGraph.peopleById.has(id) && !treeSet.has(id));
                 if (familyMissing.length === 0) return null;
                 return (
                   <button
                     type="button"
-                    onClick={() => onAddPeople([selectedPerson.id, ...familyMissing])}
+                    onClick={() => addTreePeople([selectedPerson.id, ...familyMissing])}
                     className="col-span-2 h-7 px-2 rounded border border-[#E4E1D9] bg-[#FAF9F5] hover:bg-[#EEF2F6] text-[#1E3A5F] text-[11px] font-medium cursor-pointer"
                   >
-                    + Add immediate family ({familyMissing.length}) to Timeline
+                    + Add immediate family ({familyMissing.length}) to Tree
                   </button>
                 );
               })()}
+              {!isEmbedded && onAddPeople && activePeopleCount === 0 && (
+                <button
+                  type="button"
+                  onClick={() => onAddPeople([selectedPerson.id])}
+                  className="col-span-2 h-7 px-2 rounded border border-[#E4E1D9] bg-white hover:bg-[#FAF9F5] text-[#5C616B] text-[11px] cursor-pointer"
+                >
+                  + Add to Timeline
+                </button>
+              )}
             </div>
 
-            {/* Immediate family links */}
+            {/* Immediate family links (sorted oldest-first) */}
             {(
               [
                 {label: 'Parents', ids: selectedPerson.parentIds},
@@ -1917,31 +2431,101 @@ export function FamilyTreeView({
                 {label: 'Children', ids: selectedPerson.childIds},
               ] as const
             ).map((grp) => {
+              const rawCount = grp.ids.length;
               const items = grp.ids
                 .map((id) => fullGraph.peopleById.get(id))
-                .filter((x): x is Person => Boolean(x));
-              if (items.length === 0) return null;
+                .filter((x): x is Person => Boolean(x))
+                .sort((a, b) => {
+                  const ya = a.birthYear && a.birthYear > 1000 ? a.birthYear : 9999;
+                  const yb = b.birthYear && b.birthYear > 1000 ? b.birthYear : 9999;
+                  if (ya !== yb) return ya - yb;
+                  return a.fullName.localeCompare(b.fullName);
+                });
+              const missingCount = Math.max(0, rawCount - items.length);
+              if (items.length === 0 && missingCount === 0) return null;
+              const hiddenInGroup = items.filter((rel) => !visibleIds.has(rel.id));
               return (
                 <div key={grp.label} className="space-y-1 pt-2 border-t border-[#EFECE5]">
-                  <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[#8A8F99]">
-                    {grp.label}
+                  <div className="flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wide text-[#8A8F99]">
+                    <span>{grp.label}</span>
+                    <span className="inline-flex items-center gap-2">
+                      {!isEmbedded && grp.label === 'Children' && hiddenInGroup.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => addTreePeople(hiddenInGroup.map((c) => c.id))}
+                          className="normal-case font-medium text-[#1E3A5F] hover:underline cursor-pointer"
+                        >
+                          + Add all
+                        </button>
+                      )}
+                      <span className="font-mono-nums">{items.length}</span>
+                    </span>
                   </div>
                   <div className="space-y-0.5">
-                    {items.map((rel) => (
-                      <button
-                        key={rel.id}
-                        type="button"
-                        onClick={() => panToPerson(rel.id)}
-                        className="w-full px-2 py-1 rounded text-left hover:bg-[#FAF9F5] flex items-center justify-between gap-2 cursor-pointer"
-                      >
-                        <span className="truncate font-medium text-[#1B1E23]">
-                          {rel.fullName}
-                        </span>
-                        <span className="font-mono-nums text-[10px] text-[#5C616B] shrink-0">
-                          {rel.birthYear}
-                        </span>
-                      </button>
-                    ))}
+                    {items.map((rel) => {
+                      const inView = visibleIds.has(rel.id);
+                      return (
+                        <div key={rel.id} className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (inView) {
+                                panToPerson(rel.id);
+                              } else if (!isEmbedded) {
+                                addTreePeople([rel.id]);
+                                if (scopeMode !== 'selected') setScopeMode('selected');
+                              }
+                            }}
+                            disabled={!inView && isEmbedded}
+                            className={`flex-1 min-w-0 px-2 py-1 rounded text-left flex items-center justify-between gap-2 ${
+                              inView
+                                ? 'hover:bg-[#FAF9F5] cursor-pointer'
+                                : !isEmbedded
+                                ? 'hover:bg-[#EEF2F6] opacity-75 hover:opacity-100 cursor-pointer'
+                                : 'opacity-55 cursor-default'
+                            }`}
+                            title={
+                              inView
+                                ? 'Center tree on this person'
+                                : !isEmbedded
+                                ? 'Add this person to the Tree list'
+                                : 'Not included in this story tree'
+                            }
+                          >
+                            <span className="truncate font-medium text-[#1B1E23]">
+                              {!inView && !isEmbedded && (
+                                <span className="mr-1 text-[#1E3A5F] font-semibold">+</span>
+                              )}
+                              {rel.fullName}
+                              {!inView && isEmbedded && (
+                                <span className="ml-1 text-[10px] font-normal text-[#8A8F99]">
+                                  (hidden)
+                                </span>
+                              )}
+                            </span>
+                            <span className="font-mono-nums text-[10px] text-[#5C616B] shrink-0">
+                              {hasKnownYear(rel.birthYear) ? rel.birthYear : '—'}
+                            </span>
+                          </button>
+                          {inView && isExactCohortEdit && treeSet.has(rel.id) && (
+                            <button
+                              type="button"
+                              onClick={() => toggleTreePerson(rel.id)}
+                              className="p-1 text-[#A59E90] hover:text-[#8C3B3B] cursor-pointer shrink-0"
+                              title={`Remove ${rel.fullName} from Tree list`}
+                              aria-label={`Remove ${rel.fullName} from Tree list`}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {missingCount > 0 && (
+                      <p className="px-2 pt-0.5 text-[10.5px] text-[#8A8F99]">
+                        {missingCount} linked {missingCount === 1 ? 'record' : 'records'} not in loaded dataset (e.g. private or omitted in Gramps).
+                      </p>
+                    )}
                   </div>
                 </div>
               );
@@ -1949,6 +2533,152 @@ export function FamilyTreeView({
           </aside>
         )}
       </div>
+
+      {/* Floating single-layer "+ add children / spouse" chooser popover */}
+      {childMenu && (() => {
+        const focusPerson = fullGraph.peopleById.get(childMenu.personId);
+        if (!focusPerson) return null;
+        const sortByBirth = (a: Person, b: Person) => {
+          const ya = hasKnownYear(a.birthYear) ? a.birthYear : 9999;
+          const yb = hasKnownYear(b.birthYear) ? b.birthYear : 9999;
+          if (ya !== yb) return ya - yb;
+          return a.fullName.localeCompare(b.fullName);
+        };
+        const spouses = focusPerson.spouseIds
+          .map((id) => fullGraph.peopleById.get(id))
+          .filter((p): p is Person => Boolean(p))
+          .sort(sortByBirth);
+        const children = focusPerson.childIds
+          .map((id) => fullGraph.peopleById.get(id))
+          .filter((p): p is Person => Boolean(p))
+          .sort(sortByBirth);
+        const hiddenChildren = children.filter((c) => !treeSet.has(c.id));
+        const allChildrenShown = children.length > 0 && hiddenChildren.length === 0;
+        const shownDescendants = getAllDescendantIds(focusPerson.id).filter((id) =>
+          treeSet.has(id)
+        );
+
+        return (
+          <div
+            ref={childMenuRef}
+            style={{top: childMenu.top, left: childMenu.left}}
+            className="fixed z-[950] w-[286px] bg-white border border-[#D8D4C9] rounded-lg shadow-xl p-3 text-xs space-y-2.5"
+          >
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#EFECE5]">
+              <span className="font-semibold text-[#1B1E23] truncate">
+                {focusPerson.givenName}’s family layer
+              </span>
+              <button
+                type="button"
+                onClick={() => setChildMenu(null)}
+                className="text-[#8A8F99] hover:text-[#1B1E23] cursor-pointer"
+                aria-label="Close family chooser"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {spouses.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-[#8A8F99]">
+                  Spouse{spouses.length === 1 ? '' : 's'}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {spouses.map((sp) => {
+                    const shown = treeSet.has(sp.id);
+                    return (
+                      <button
+                        key={sp.id}
+                        type="button"
+                        onClick={() => toggleTreePerson(sp.id)}
+                        className={`px-2 py-1 rounded-md border text-[11px] inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                          shown
+                            ? 'bg-[#1E3A5F] border-[#1E3A5F] text-white'
+                            : 'bg-[#FAF9F5] border-[#D8D4C9] text-[#1B1E23] hover:border-[#1E3A5F] hover:bg-[#EEF2F6]'
+                        }`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${shown ? 'bg-white' : ''}`}
+                          style={shown ? undefined : {backgroundColor: colorOfPerson(sp)}}
+                        />
+                        <span className="truncate max-w-[190px]">{sp.fullName}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-[#8A8F99]">
+                  Children ({children.length - hiddenChildren.length}/{children.length})
+                </span>
+                {children.length > 0 && !allChildrenShown && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      addTreePeople(children.map((c) => c.id));
+                      setChildMenu(null);
+                    }}
+                    className="px-2 py-0.5 rounded bg-[#EEF2F6] border border-[#C6D2E0] text-[#1E3A5F] text-[10.5px] font-medium hover:bg-[#DFE7F0] cursor-pointer"
+                  >
+                    Add all ({hiddenChildren.length})
+                  </button>
+                )}
+              </div>
+
+              <div className="max-h-48 overflow-y-auto space-y-1 pr-0.5">
+                {children.map((ch) => {
+                  const shown = treeSet.has(ch.id);
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      onClick={() => toggleTreePerson(ch.id)}
+                      className={`w-full px-2 py-1.5 rounded-md border text-[11px] flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                        shown
+                          ? 'bg-[#1E3A5F] border-[#1E3A5F] text-white'
+                          : 'bg-[#FAF9F5] border-[#D8D4C9] text-[#1B1E23] hover:border-[#1E3A5F] hover:bg-[#EEF2F6]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${shown ? 'bg-white' : ''}`}
+                          style={shown ? undefined : {backgroundColor: colorOfPerson(ch)}}
+                        />
+                        <span className="truncate">{ch.fullName}</span>
+                      </span>
+                      <span
+                        className={`font-mono-nums text-[10px] shrink-0 ${
+                          shown ? 'text-white/80' : 'text-[#5C616B]'
+                        }`}
+                      >
+                        {hasKnownYear(ch.birthYear) ? ch.birthYear : '—'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {shownDescendants.length > 0 && (
+              <div className="pt-1.5 border-t border-[#EFECE5]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    removeTreeDescendants(focusPerson.id);
+                    setChildMenu(null);
+                  }}
+                  className="w-full h-7 px-2 rounded border border-[#E8D5D5] bg-[#FDF6F6] hover:bg-[#F9EAEA] text-[#8C3B3B] text-[11px] font-medium cursor-pointer"
+                >
+                  Remove shown descendants ({shownDescendants.length})
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Magnifying-glass hover lens card */}
       {lensEnabled && hoveredPerson && (() => {
@@ -1980,7 +2710,7 @@ export function FamilyTreeView({
                 className="w-9 h-9 rounded-full shrink-0 border-2 border-white shadow-sm flex items-center justify-center text-white font-display font-semibold text-xs"
                 style={{backgroundColor: pColor}}
               >
-                {hoveredPerson.givenName.charAt(0)}
+                {(hoveredPerson.givenName || '').charAt(0)}
                 {normalizeSurname(hoveredPerson).charAt(0)}
               </div>
               <div className="min-w-0">
@@ -1988,8 +2718,10 @@ export function FamilyTreeView({
                   {hoveredPerson.fullName}
                 </div>
                 <div className="font-mono-nums text-[10.5px] text-[#5C616B]">
-                  {hoveredPerson.birthYear}–{hoveredPerson.deathYear || ''} · Gen{' '}
-                  {(fullGraph.generations.get(hoveredPerson.id) ?? 0) + 1}
+                  {formatLifeYears(hoveredPerson.birthYear, hoveredPerson.deathYear)
+                    ? `${formatLifeYears(hoveredPerson.birthYear, hoveredPerson.deathYear)} · `
+                    : ''}
+                  Gen {(fullGraph.generations.get(hoveredPerson.id) ?? 0) + 1}
                 </div>
               </div>
             </div>
@@ -2002,12 +2734,23 @@ export function FamilyTreeView({
                   {hoveredPerson.religion}
                 </span>
               )}
-              {hoveredPerson.childIds.length > 0 && (
-                <span className="text-[#5C616B]">
-                  {hoveredPerson.childIds.length}{' '}
-                  {hoveredPerson.childIds.length === 1 ? 'child' : 'children'}
-                </span>
-              )}
+              {hoveredPerson.childIds.length > 0 && (() => {
+                const loadedChildren = hoveredPerson.childIds.filter((cid) =>
+                  fullGraph.peopleById.has(cid)
+                );
+                const shownChildren = loadedChildren.filter((cid) => visibleIds.has(cid));
+                const missing = hoveredPerson.childIds.length - loadedChildren.length;
+                return (
+                  <span className="text-[#5C616B]">
+                    {shownChildren.length}
+                    {shownChildren.length !== loadedChildren.length
+                      ? `/${loadedChildren.length}`
+                      : ''}{' '}
+                    {loadedChildren.length === 1 ? 'child' : 'children'}
+                    {missing > 0 ? ` (+${missing} unavailable)` : ''}
+                  </span>
+                );
+              })()}
             </div>
             {spouseNames.length > 0 && (
               <div className="text-[10.5px] text-[#5C616B] truncate">

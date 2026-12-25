@@ -27,7 +27,7 @@ import {
   makeMediaCacheKey,
   saveCachedMediaThumbnail,
 } from '../services/mediaCache';
-import {formatEventDate} from '../utils/eventIcons';
+import {formatEventDate, hasKnownYear} from '../utils/eventIcons';
 import {NotesEditor, type DraftNoteItem} from './NotesEditor';
 import {GrampsMediaImage} from './GrampsMediaImage';
 
@@ -49,6 +49,8 @@ interface MediaInspectorProps {
   grampsSession: GrampsSession | null;
   onSave: (payload: SaveMediaPayload) => void;
   onInspectEvent?: (eventId: string) => void;
+  hasDossier?: boolean;
+  onOpenDossier?: () => void;
   onClose: () => void;
 }
 
@@ -88,6 +90,8 @@ export function MediaInspector({
   grampsSession,
   onSave,
   onInspectEvent,
+  hasDossier = false,
+  onOpenDossier,
   onClose,
 }: MediaInspectorProps) {
   const canEdit = role === 'editor';
@@ -156,6 +160,7 @@ export function MediaInspector({
   const [fullSrc, setFullSrc] = useState<string | null>(media.url || null);
   const [imgLoading, setImgLoading] = useState(!media.url && Boolean(grampsSession));
   const [imgError, setImgError] = useState<string | null>(null);
+  const [imgRetryCount, setImgRetryCount] = useState(0);
 
   useEffect(() => {
     if (media.url) {
@@ -229,7 +234,7 @@ export function MediaInspector({
       cancelled = true;
       if (cachedObjUrl) URL.revokeObjectURL(cachedObjUrl);
     };
-  }, [media.id, media.url, grampsSession]);
+  }, [media.id, media.url, grampsSession, imgRetryCount]);
 
   // Interactive drag-to-crop logic
   const imageWrapRef = useRef<HTMLDivElement | null>(null);
@@ -372,7 +377,7 @@ export function MediaInspector({
       .filter(
         (p) =>
           p.fullName.toLowerCase().includes(q) ||
-          String(p.birthYear).includes(q)
+          (hasKnownYear(p.birthYear) && String(p.birthYear).includes(q))
       )
       .slice(0, 15);
   }, [allPeople, linkedPersonIds, personQuery]);
@@ -437,14 +442,34 @@ export function MediaInspector({
               {title || media.title}
             </h2>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 rounded-md text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#EAE7DF] cursor-pointer"
-            aria-label="Close media inspector"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenDossier && (
+              <button
+                type="button"
+                onClick={onOpenDossier}
+                className={`h-7 px-2.5 rounded-md border text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                  hasDossier
+                    ? 'bg-[#FAF4E8] border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                    : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#FAF9F5]'
+                }`}
+                title="Open media dossier"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Dossier</span>
+                {hasDossier && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57]" aria-hidden="true" />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-md text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#EAE7DF] cursor-pointer"
+              aria-label="Close media inspector"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </header>
 
         {/* 2-column body */}
@@ -471,6 +496,15 @@ export function MediaInspector({
                 <div className="flex flex-col items-center justify-center gap-2 text-xs text-[#8A8F99] py-12 text-center px-4">
                   <ImageOff className="w-6 h-6" />
                   <span>{imgError || 'Image unavailable'}</span>
+                  {grampsSession && !media.url && (
+                    <button
+                      type="button"
+                      onClick={() => setImgRetryCount((c) => c + 1)}
+                      className="mt-1 px-3 py-1 rounded-md border border-[#D8D4C9] bg-white hover:bg-[#EEF2F6] text-[11px] font-medium text-[#1E3A5F] cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -852,7 +886,7 @@ export function MediaInspector({
                               <span className="truncate">{p.fullName}</span>
                             </span>
                             <span className="text-[11px] font-mono-nums text-[#8A8F99] shrink-0">
-                              {p.birthYear}
+                              {hasKnownYear(p.birthYear) ? p.birthYear : ''}
                             </span>
                           </button>
                         ))

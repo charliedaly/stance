@@ -3,16 +3,22 @@ import L from 'leaflet';
 import {
   ArrowDown,
   ArrowUp,
+  BookOpen,
   ChevronLeft,
   ChevronRight,
   Compass,
   Edit3,
+  GitBranch,
   Layers,
+  Map as MapIcon,
   Play,
   Plus,
   Trash2,
 } from 'lucide-react';
 import type {
+  DossierTarget,
+  EntityDossier,
+  GrampsNote,
   GrampsSession,
   HistoricMapLayer,
   HistoricalMilestone,
@@ -23,13 +29,18 @@ import type {
   Story,
   StoryStop,
   HistoryPackPrefs,
+  TreeViewPrefs,
   UserRole,
 } from '../types/genealogy';
-import {extractYear} from '../utils/eventIcons';
+import {extractYear, formatLifeYears} from '../utils/eventIcons';
 import {selectBestHistoricMap} from '../utils/geoTiles';
 import {buildStreetSignHtml} from '../utils/streetSign';
 import {LinearTimeline} from './LinearTimeline';
+import {FamilyTreeView} from './FamilyTreeView';
 import {GrampsMediaImage} from './GrampsMediaImage';
+import {MentionText} from './MentionText';
+import {MentionTextarea} from './MentionTextarea';
+import {StoryDossierDraftModal} from './StoryDossierDraftModal';
 
 interface StoryViewProps {
   stories: Story[];
@@ -41,12 +52,24 @@ interface StoryViewProps {
   historyPacks?: HistoryPackPrefs;
   onChangeHistoryPacks?: (next: HistoryPackPrefs) => void;
   historySourceCounts?: Record<keyof HistoryPackPrefs, number>;
+  showHistorical?: boolean;
+  onChangeShowHistorical?: (next: boolean) => void;
+  treePrefs?: TreeViewPrefs;
   role: UserRole;
   grampsSession?: GrampsSession | null;
   grampsMedia?: MediaAttachment[];
   onUpdateStories: (stories: Story[]) => void;
   onInspectEvent: (eventId: string) => void;
+  onInspectPerson?: (personId: string) => void;
   onOpenInAtlas: (personIds: string[], eventId?: string) => void;
+  defaultTreePersonIds?: string[];
+  onEditTreeInTab?: (personIds: string[]) => void;
+  dossierKeys?: Set<string>;
+  dossiers?: Record<string, EntityDossier>;
+  notesCatalog?: GrampsNote[];
+  onSaveDossier?: (dossier: EntityDossier) => void;
+  onOpenDossier?: (target: DossierTarget) => void;
+  jumpToStop?: {storyId: string; stopIndex: number; nonce: number} | null;
 }
 
 const STORAGE_STORY_VIEW_KEY = 'chronoatlas_story_view_prefs_v1';
@@ -66,6 +89,7 @@ interface StoryViewPrefs {
   selectedStoryId: string;
   stopIndex: number;
   mode: 'present' | 'edit';
+  stageView: 'map' | 'tree';
   showHistoricOverlay: boolean;
   sidebarWidth: number;
 }
@@ -91,6 +115,7 @@ function loadStoryViewPrefs(stories: Story[]): StoryViewPrefs {
             ? Math.floor(p.stopIndex)
             : 0,
         mode: p.mode === 'edit' ? 'edit' : 'present',
+        stageView: p.stageView === 'tree' ? 'tree' : 'map',
         showHistoricOverlay:
           typeof p.showHistoricOverlay === 'boolean' ? p.showHistoricOverlay : true,
         sidebarWidth: validWidth,
@@ -103,6 +128,7 @@ function loadStoryViewPrefs(stories: Story[]): StoryViewPrefs {
     selectedStoryId: stories[0]?.id || '',
     stopIndex: 0,
     mode: 'present',
+    stageView: 'map',
     showHistoricOverlay: true,
     sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
   };
@@ -118,13 +144,34 @@ export function StoryView({
   historyPacks,
   onChangeHistoryPacks,
   historySourceCounts,
+  showHistorical,
+  onChangeShowHistorical,
+  treePrefs,
   role,
   grampsSession = null,
   grampsMedia = [],
   onUpdateStories,
   onInspectEvent,
+  onInspectPerson,
   onOpenInAtlas,
+  defaultTreePersonIds,
+  onEditTreeInTab,
+  dossierKeys,
+  dossiers,
+  notesCatalog,
+  onSaveDossier,
+  onOpenDossier,
+  jumpToStop,
 }: StoryViewProps) {
+  const emptyDossierKeys = useMemo(() => new Set<string>(), []);
+  const activeDossierKeys = dossierKeys || emptyDossierKeys;
+  const activeDossiers = dossiers || {};
+  const [draftModalOpen, setDraftModalOpen] = useState(false);
+  const [draftModalTab, setDraftModalTab] = useState<'draft' | 'review'>('draft');
+  const needsReviewCount = useMemo(
+    () => Object.values(activeDossiers).filter((d) => Boolean(d.needsReview)).length,
+    [activeDossiers]
+  );
   const initialStoryPrefs = useMemo(() => loadStoryViewPrefs(stories), []);
   const [selectedStoryId, setSelectedStoryId] = useState<string>(
     initialStoryPrefs.selectedStoryId
@@ -143,6 +190,9 @@ export function StoryView({
   );
   const [lightboxMedia, setLightboxMedia] = useState<MediaAttachment | null>(null);
   const [editingCropIdx, setEditingCropIdx] = useState<number | null>(null);
+  const [fallbackStageView, setFallbackStageView] = useState<'map' | 'tree'>(
+    initialStoryPrefs.stageView
+  );
 
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -151,27 +201,19 @@ export function StoryView({
   }, [stopIndex, selectedStoryId]);
 
   useEffect(() => {
+    if (!jumpToStop) return;
+    setSelectedStoryId(jumpToStop.storyId);
+    setStopIndex(jumpToStop.stopIndex);
+    setMode('present');
+  }, [jumpToStop]);
+
+  useEffect(() => {
     const mq = window.matchMedia('(min-width: 1024px)');
     const sync = () => setIsDesktopSplit(mq.matches);
     sync();
     mq.addEventListener('change', sync);
     return () => mq.removeEventListener('change', sync);
   }, []);
-
-  useEffect(() => {
-    try {
-      const prefs: StoryViewPrefs = {
-        selectedStoryId,
-        stopIndex,
-        mode,
-        showHistoricOverlay,
-        sidebarWidth,
-      };
-      localStorage.setItem(STORAGE_STORY_VIEW_KEY, JSON.stringify(prefs));
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [selectedStoryId, stopIndex, mode, showHistoricOverlay, sidebarWidth]);
 
   useEffect(() => {
     if (!isDraggingSplit) return;
@@ -230,10 +272,47 @@ export function StoryView({
     [stories, selectedStoryId]
   );
 
+  const hasCustomStoryTree = Boolean(activeStory?.treePersonIds?.length);
+  const storyTreePersonIds = useMemo(
+    () =>
+      activeStory?.treePersonIds?.length
+        ? activeStory.treePersonIds
+        : defaultTreePersonIds || [],
+    [activeStory?.treePersonIds, defaultTreePersonIds]
+  );
+
   const safeStopIndex = activeStory
     ? Math.max(0, Math.min(activeStory.stops.length - 1, stopIndex))
     : 0;
   const activeStop: StoryStop | null = activeStory?.stops[safeStopIndex] || null;
+  const stageView: 'map' | 'tree' = activeStop
+    ? activeStop.viewMode || 'map'
+    : fallbackStageView;
+
+  useEffect(() => {
+    try {
+      const prefs: StoryViewPrefs = {
+        selectedStoryId,
+        stopIndex,
+        mode,
+        stageView,
+        showHistoricOverlay,
+        sidebarWidth,
+      };
+      localStorage.setItem(STORAGE_STORY_VIEW_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [selectedStoryId, stopIndex, mode, stageView, showHistoricOverlay, sidebarWidth]);
+
+  useEffect(() => {
+    if (stageView === 'map') {
+      const id = window.setTimeout(() => {
+        mapRef.current?.invalidateSize({animate: false});
+      }, 40);
+      return () => window.clearTimeout(id);
+    }
+  }, [stageView]);
 
   const activePlace = useMemo(() => {
     if (!activeStop) return null;
@@ -300,7 +379,13 @@ export function StoryView({
     routeGroupRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
 
-    const obs = new ResizeObserver(() => map.invalidateSize({animate: false}));
+    const obs = new ResizeObserver(() => {
+      try {
+        map.invalidateSize({animate: false});
+      } catch {
+        // ignore resize errors during unmount
+      }
+    });
     obs.observe(mapDivRef.current);
 
     return () => {
@@ -357,7 +442,15 @@ export function StoryView({
       const pid =
         stop.placeId || (stop.eventId ? eventMap.get(stop.eventId)?.placeId : undefined);
       const pl = pid ? placeMap.get(pid) : undefined;
-      if (!pl || pl.lat === null || pl.lon === null) return;
+      if (
+        !pl ||
+        typeof pl.lat !== 'number' ||
+        typeof pl.lon !== 'number' ||
+        !Number.isFinite(pl.lat) ||
+        !Number.isFinite(pl.lon)
+      ) {
+        return;
+      }
       pts.push([pl.lat, pl.lon]);
 
       const isCurrent = idx === safeStopIndex;
@@ -407,13 +500,27 @@ export function StoryView({
 
     // Secondary mentioned landmark pins for the active stop (e.g. Strand & King's College School)
     const activeFramePts: L.LatLngExpression[] = [];
-    if (activePlace && activePlace.lat !== null && activePlace.lon !== null) {
+    if (
+      activePlace &&
+      typeof activePlace.lat === 'number' &&
+      typeof activePlace.lon === 'number' &&
+      Number.isFinite(activePlace.lat) &&
+      Number.isFinite(activePlace.lon)
+    ) {
       activeFramePts.push([activePlace.lat, activePlace.lon]);
     }
     const secondaryIds = activeStop?.secondaryPlaceIds || [];
     secondaryIds.forEach((secId) => {
       const secPlace = placeMap.get(secId);
-      if (!secPlace || secPlace.lat === null || secPlace.lon === null) return;
+      if (
+        !secPlace ||
+        typeof secPlace.lat !== 'number' ||
+        typeof secPlace.lon !== 'number' ||
+        !Number.isFinite(secPlace.lat) ||
+        !Number.isFinite(secPlace.lon)
+      ) {
+        return;
+      }
       activeFramePts.push([secPlace.lat, secPlace.lon]);
 
       const secHtml = `<div style="width:22px;height:22px;border-radius:999px;background:#FFFDF7;border:2.5px dashed #8A601E;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 10px rgba(27,30,35,0.24);"><span style="width:7px;height:7px;border-radius:999px;background:#8A601E;"></span></div>`;
@@ -436,20 +543,33 @@ export function StoryView({
       secMarker.addTo(group);
     });
 
+    // CRITICAL: Leaflet's flyTo/flyToBounds divides by 0 -> NaN and throws synchronously
+    // when the map container is hidden (display: none, 0x0 size), e.g. while viewing the Tree.
+    if (stageView !== 'map') return;
+    map.invalidateSize({animate: false});
+    const mapSize = map.getSize();
+    if (!mapSize || mapSize.x <= 0 || mapSize.y <= 0) return;
+
     if (activeFramePts.length >= 2) {
       map.flyToBounds(L.latLngBounds(activeFramePts), {
         padding: [68, 68],
         maxZoom: activeStop?.mapZoom || 14,
         duration: 0.75,
       });
-    } else if (activePlace && activePlace.lat !== null && activePlace.lon !== null) {
+    } else if (
+      activePlace &&
+      typeof activePlace.lat === 'number' &&
+      typeof activePlace.lon === 'number' &&
+      Number.isFinite(activePlace.lat) &&
+      Number.isFinite(activePlace.lon)
+    ) {
       map.flyTo([activePlace.lat, activePlace.lon], activeStop?.mapZoom || 14, {
         duration: 0.75,
       });
     } else if (pts.length > 0) {
       map.fitBounds(L.latLngBounds(pts), {padding: [48, 48], maxZoom: 14});
     }
-  }, [activeStory, safeStopIndex, activePlace, activeStop, placeMap, eventMap]);
+  }, [activeStory, safeStopIndex, activePlace, activeStop, placeMap, eventMap, stageView]);
 
   const mutateStory = (updater: (story: Story) => Story) => {
     if (!activeStory) return;
@@ -471,20 +591,23 @@ export function StoryView({
     setMode('edit');
   };
 
-  const handleAddStop = () => {
+  const handleAddStop = (viewMode: 'map' | 'tree' = 'map') => {
     const prevStop =
       activeStory && activeStory.stops.length > 0
         ? activeStory.stops[activeStory.stops.length - 1]
         : null;
+    const nextNum = (activeStory?.stops.length || 0) + 1;
     const newStop: StoryStop = {
       id: `stop-${Date.now()}`,
-      title: `Stop ${(activeStory?.stops.length || 0) + 1}`,
+      title: viewMode === 'tree' ? `Family tree ${nextNum}` : `Stop ${nextNum}`,
       narrative: '',
       personIds: prevStop?.personIds ? [...prevStop.personIds] : [],
       mapZoom: prevStop?.mapZoom || 14,
+      viewMode,
     };
     mutateStory((s) => ({...s, stops: [...s.stops, newStop]}));
     setStopIndex(activeStory?.stops.length || 0);
+    setFallbackStageView(viewMode);
   };
 
   const handleUpdateStop = (idx: number, patch: Partial<StoryStop>) => {
@@ -492,6 +615,13 @@ export function StoryView({
       ...s,
       stops: s.stops.map((st, i) => (i === idx ? {...st, ...patch} : st)),
     }));
+  };
+
+  const setStageView = (next: 'map' | 'tree') => {
+    setFallbackStageView(next);
+    if (activeStop) {
+      handleUpdateStop(safeStopIndex, {viewMode: next});
+    }
   };
 
   const handleMoveStop = (idx: number, dir: -1 | 1) => {
@@ -519,6 +649,7 @@ export function StoryView({
   const stopPeople = stopPeopleIds
     .map((id) => personMap.get(id))
     .filter((p): p is Person => Boolean(p));
+  const missingStopPeopleCount = Math.max(0, stopPeopleIds.length - stopPeople.length);
 
   const handleToggleStopPerson = (personId: string) => {
     if (!activeStop) return;
@@ -567,6 +698,37 @@ export function StoryView({
             <Plus className="w-3.5 h-3.5 text-[#1E3A5F]" />
             <span>New story</span>
           </button>
+
+          {role === 'editor' && activeStory && onSaveDossier && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftModalTab('draft');
+                  setDraftModalOpen(true);
+                }}
+                className="h-8 px-3 rounded-md border border-[#D4B982] bg-[#FAF4E8] hover:bg-[#F3E7CE] text-xs font-medium text-[#7A5416] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                title="Draft missing dossiers for events, people, or places in this story"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Draft dossiers</span>
+              </button>
+              {needsReviewCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftModalTab('review');
+                    setDraftModalOpen(true);
+                  }}
+                  className="h-8 px-2.5 rounded-md border border-[#D4B982] bg-white hover:bg-[#FAF4E8] text-[11px] font-medium text-[#7A5416] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  title="Review auto-drafted dossiers"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57]" />
+                  <span>{needsReviewCount} to review</span>
+                </button>
+              )}
+            </>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
@@ -582,22 +744,58 @@ export function StoryView({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => setShowHistoricOverlay((v) => !v)}
-            className={`h-8 px-2.5 rounded-md border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-              showHistoricOverlay
-                ? 'bg-[#EEF2F6] border-[#C6D2E0] text-[#1E3A5F]'
-                : 'bg-white border-[#D8D4C9] text-[#5C616B]'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5" />
-            <span>
-              {showHistoricOverlay && matchedHistoricMap
-                ? `${matchedHistoricMap.year} Map`
-                : 'Historic map'}
-            </span>
-          </button>
+          <div className="flex items-center p-0.5 bg-[#F2F0EA] rounded-md text-[11px]">
+            <button
+              type="button"
+              onClick={() => setStageView('map')}
+              className={`px-2.5 py-1 rounded font-medium inline-flex items-center gap-1 cursor-pointer ${
+                stageView === 'map'
+                  ? 'bg-white text-[#1E3A5F] shadow-xs'
+                  : 'text-[#5C616B]'
+              }`}
+              title="Show the story map and timeline"
+            >
+              <MapIcon className="w-3 h-3" />
+              <span>Map</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setStageView('tree')}
+              className={`px-2.5 py-1 rounded font-medium inline-flex items-center gap-1 cursor-pointer ${
+                stageView === 'tree'
+                  ? 'bg-white text-[#1E3A5F] shadow-xs'
+                  : 'text-[#5C616B]'
+              }`}
+              title="Show this story's family tree"
+            >
+              <GitBranch className="w-3 h-3" />
+              <span>Tree</span>
+              {storyTreePersonIds.length > 0 && (
+                <span className="font-mono-nums text-[10px] opacity-75">
+                  ({storyTreePersonIds.length})
+                </span>
+              )}
+            </button>
+          </div>
+
+          {stageView === 'map' && (
+            <button
+              type="button"
+              onClick={() => setShowHistoricOverlay((v) => !v)}
+              className={`h-8 px-2.5 rounded-md border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                showHistoricOverlay
+                  ? 'bg-[#EEF2F6] border-[#C6D2E0] text-[#1E3A5F]'
+                  : 'bg-white border-[#D8D4C9] text-[#5C616B]'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>
+                {showHistoricOverlay && matchedHistoricMap
+                  ? `${matchedHistoricMap.year} Map`
+                  : 'Historic map'}
+              </span>
+            </button>
+          )}
 
           <div className="flex items-center p-0.5 bg-[#F2F0EA] rounded-md text-[11px]">
             <button
@@ -634,37 +832,71 @@ export function StoryView({
         className="flex-1 min-h-0 min-w-0 flex flex-col lg:flex-row overflow-hidden"
       >
         {/* Left stage */}
-        <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden divide-y divide-[#E4E1D9]">
-          <div className="relative flex-[1.35] min-w-0 min-h-[240px] bg-[#ECEAE3] overflow-hidden">
-            <div ref={mapDivRef} className="w-full h-full" />
-            {activeStory && activeStory.stops.length > 0 && (
-              <div className="absolute top-3 left-3 z-[400] max-w-[calc(100%-24px)] truncate bg-white/95 border border-[#D8D4C9] rounded-md px-3 py-1.5 text-xs text-[#5C616B] shadow-xs">
-                Stop <span className="font-mono-nums font-semibold text-[#1E3A5F]">{safeStopIndex + 1}</span> of{' '}
-                <span className="font-mono-nums">{activeStory.stops.length}</span>
-                {activePlace ? ` · ${activePlace.name}` : ''}
-              </div>
-            )}
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+          <div
+            className={
+              stageView === 'map'
+                ? 'flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden divide-y divide-[#E4E1D9]'
+                : 'hidden'
+            }
+          >
+            <div className="relative flex-[1.35] min-w-0 min-h-[240px] bg-[#ECEAE3] overflow-hidden">
+              <div ref={mapDivRef} className="w-full h-full" />
+              {activeStory && activeStory.stops.length > 0 && (
+                <div className="absolute top-3 left-3 z-[400] max-w-[calc(100%-24px)] truncate bg-white/95 border border-[#D8D4C9] rounded-md px-3 py-1.5 text-xs text-[#5C616B] shadow-xs">
+                  Stop <span className="font-mono-nums font-semibold text-[#1E3A5F]">{safeStopIndex + 1}</span> of{' '}
+                  <span className="font-mono-nums">{activeStory.stops.length}</span>
+                  {activePlace ? ` · ${activePlace.name}` : ''}
+                </div>
+              )}
+            </div>
+
+            <div className="flex-1 min-w-0 min-h-[190px] max-h-[300px] bg-[#FAF9F5] overflow-hidden">
+              <LinearTimeline
+                people={people}
+                activePersonIds={stopPeopleIds}
+                events={events}
+                places={places}
+                milestones={milestones}
+                historyPacks={historyPacks}
+                onChangeHistoryPacks={onChangeHistoryPacks}
+                historySourceCounts={historySourceCounts}
+                showHistorical={showHistorical}
+                onChangeShowHistorical={onChangeShowHistorical}
+                selectedEventId={activeStop?.eventId || null}
+                role={role}
+                allowRowControls={mode === 'edit'}
+                onSelectEvent={() => {}}
+                onInspectEvent={onInspectEvent}
+                onTogglePerson={handleToggleStopPerson}
+                onReorderPeople={handleReorderStopPeople}
+                dossierKeys={activeDossierKeys}
+                onOpenDossier={onOpenDossier}
+              />
+            </div>
           </div>
 
-          <div className="flex-1 min-w-0 min-h-[190px] max-h-[300px] bg-[#FAF9F5] overflow-hidden">
-            <LinearTimeline
-              people={people}
-              activePersonIds={stopPeopleIds}
-              events={events}
-              places={places}
-              milestones={milestones}
-              historyPacks={historyPacks}
-              onChangeHistoryPacks={onChangeHistoryPacks}
-              historySourceCounts={historySourceCounts}
-              selectedEventId={activeStop?.eventId || null}
-              role={role}
-              allowRowControls={mode === 'edit'}
-              onSelectEvent={() => {}}
-              onInspectEvent={onInspectEvent}
-              onTogglePerson={handleToggleStopPerson}
-              onReorderPeople={handleReorderStopPeople}
-            />
-          </div>
+          {stageView === 'tree' && (
+            <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+              <FamilyTreeView
+                key={activeStory?.id || 'story-tree'}
+                people={people}
+                activePersonIds={stopPeopleIds}
+                treePersonIds={storyTreePersonIds}
+                onChangeTreePeople={() => {}}
+                onTogglePerson={() => {}}
+                onInspectPerson={(pid) => onInspectPerson?.(pid)}
+                onShowInAtlas={(pids) => onOpenInAtlas(pids)}
+                treePrefs={treePrefs}
+                dossierKeys={activeDossierKeys}
+                onOpenDossier={onOpenDossier}
+                embeddedInStory={{
+                  storyTitle: activeStory?.title || '',
+                  onEditInTreeTab: () => onEditTreeInTab?.(storyTreePersonIds),
+                }}
+              />
+            </div>
+          )}
         </div>
 
         {/* Draggable vertical resize divider (desktop) */}
@@ -722,9 +954,29 @@ export function StoryView({
             <>
               {/* Story title header & chapter stepper dots */}
               <div className="px-6 py-4 border-b border-[#E4E1D9] space-y-2">
-                <h1 className="font-display text-lg font-semibold text-[#1B1E23] leading-snug">
-                  {activeStory.title}
-                </h1>
+                <div className="flex items-start justify-between gap-2">
+                  <h1 className="font-display text-lg font-semibold text-[#1B1E23] leading-snug">
+                    {activeStory.title}
+                  </h1>
+                  {onOpenDossier && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenDossier({kind: 'story', id: activeStory.id})}
+                      className={`h-6 px-2 rounded border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0 ${
+                        activeDossierKeys.has(`story:${activeStory.id}`)
+                          ? 'bg-[#FAF4E8] border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                          : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#FAF9F5]'
+                      }`}
+                      title="Open story dossier"
+                    >
+                      <BookOpen className="w-3 h-3" />
+                      <span>Dossier</span>
+                      {activeDossierKeys.has(`story:${activeStory.id}`) && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57]" aria-hidden="true" />
+                      )}
+                    </button>
+                  )}
+                </div>
                 {activeStory.subtitle && (
                   <p className="text-xs text-[#5C616B] leading-relaxed">
                     {activeStory.subtitle}
@@ -733,21 +985,31 @@ export function StoryView({
 
                 {activeStory.stops.length > 0 && (
                   <div className="pt-2 flex items-center gap-1.5 flex-wrap">
-                    {activeStory.stops.map((st, idx) => (
-                      <button
-                        key={st.id}
-                        type="button"
-                        onClick={() => setStopIndex(idx)}
-                        className={`h-6 px-2 rounded text-[11px] font-mono-nums font-medium cursor-pointer transition-colors ${
-                          idx === safeStopIndex
-                            ? 'bg-[#1E3A5F] text-white'
-                            : 'bg-[#F2F0EA] text-[#5C616B] hover:text-[#1B1E23]'
-                        }`}
-                        title={st.title}
-                      >
-                        {idx + 1}
-                      </button>
-                    ))}
+                    {activeStory.stops.map((st, idx) => {
+                      const isTree = st.viewMode === 'tree';
+                      return (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => setStopIndex(idx)}
+                          className={`h-6 px-2 rounded text-[11px] font-mono-nums font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                            idx === safeStopIndex
+                              ? 'bg-[#1E3A5F] text-white'
+                              : isTree
+                                ? 'bg-[#EEF2F6] text-[#1E3A5F] hover:bg-[#DCE4EE]'
+                                : 'bg-[#F2F0EA] text-[#5C616B] hover:text-[#1B1E23]'
+                          }`}
+                          title={`Stop ${idx + 1} (${isTree ? 'Family tree' : 'Map'}): ${st.title}`}
+                        >
+                          {isTree ? (
+                            <GitBranch className="w-2.5 h-2.5 shrink-0" />
+                          ) : (
+                            <MapIcon className="w-2.5 h-2.5 shrink-0 opacity-75" />
+                          )}
+                          <span>{idx + 1}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -759,16 +1021,30 @@ export function StoryView({
                     <p className="text-sm text-[#5C616B]">
                       This story has no stops yet.
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMode('edit');
-                        handleAddStop();
-                      }}
-                      className="px-4 py-2 rounded-md bg-[#1E3A5F] text-white text-xs font-medium cursor-pointer"
-                    >
-                      Add first stop
-                    </button>
+                    <div className="flex items-center justify-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMode('edit');
+                          handleAddStop('map');
+                        }}
+                        className="px-3.5 py-2 rounded-md bg-[#1E3A5F] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <MapIcon className="w-3.5 h-3.5" />
+                        <span>Add map stop</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMode('edit');
+                          handleAddStop('tree');
+                        }}
+                        className="px-3.5 py-2 rounded-md border border-[#1E3A5F] bg-[#EEF2F6] text-[#1E3A5F] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <GitBranch className="w-3.5 h-3.5" />
+                        <span>Add tree stop</span>
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <div className="space-y-4">
@@ -785,7 +1061,24 @@ export function StoryView({
                       {activePlace && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span>{activePlace.name}</span>
+                          {onOpenDossier ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenDossier({kind: 'place', id: activePlace.id})}
+                              className={`inline-flex items-center gap-1 hover:underline cursor-pointer ${
+                                activeDossierKeys.has(`place:${activePlace.id}`)
+                                  ? 'text-[#7A5416] font-medium'
+                                  : 'text-[#5C616B]'
+                              }`}
+                            >
+                              {activeDossierKeys.has(`place:${activePlace.id}`) && (
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57]" />
+                              )}
+                              <span>{activePlace.name}</span>
+                            </button>
+                          ) : (
+                            <span>{activePlace.name}</span>
+                          )}
                         </>
                       )}
                     </div>
@@ -794,9 +1087,23 @@ export function StoryView({
                       {activeStop.title}
                     </h2>
 
-                    <p className="text-[15px] text-[#2A2D34] leading-[1.7] whitespace-pre-wrap">
-                      {activeStop.narrative || 'No story text added yet. Switch to Edit to write what happened here.'}
-                    </p>
+                    {activeStop.narrative ? (
+                      <MentionText
+                        text={activeStop.narrative}
+                        people={people}
+                        places={places}
+                        events={events}
+                        mediaList={grampsMedia}
+                        stories={stories}
+                        historicMaps={historicMaps}
+                        dossierKeys={activeDossierKeys}
+                        onOpenDossier={onOpenDossier}
+                      />
+                    ) : (
+                      <p className="text-[15px] text-[#5C616B] leading-[1.7]">
+                        No story text added yet. Switch to Edit to write what happened here.
+                      </p>
+                    )}
 
                     {(activeStop.media?.length || 0) > 0 && (
                       <div className="pt-2 space-y-3">
@@ -821,25 +1128,59 @@ export function StoryView({
                       </div>
                     )}
 
-                    {stopPeople.length > 0 && (
+                    {(stopPeople.length > 0 || missingStopPeopleCount > 0) && (
                       <div className="pt-4 border-t border-[#EFECE5] space-y-2">
                         <div className="text-xs font-medium text-[#5C616B]">
                           People in this stop
                         </div>
-                        <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs">
-                          {stopPeople.map((p) => (
-                            <span key={p.id} className="inline-flex items-center gap-1.5 text-[#1B1E23]">
-                              <span
-                                className="w-2 h-2 rounded-full"
-                                style={{backgroundColor: p.colorOverride || p.color}}
-                              />
-                              <span>{p.fullName}</span>
-                              <span className="font-mono-nums text-[#8A8F99]">
-                                {p.birthYear}–{p.deathYear ?? '…'}
-                              </span>
-                            </span>
-                          ))}
-                        </div>
+                        {stopPeople.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 text-xs">
+                            {stopPeople.map((p) => {
+                              const hasD = activeDossierKeys.has(`person:${p.id}`);
+                              return (
+                                <button
+                                  key={p.id}
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenDossier
+                                      ? onOpenDossier({kind: 'person', id: p.id})
+                                      : onInspectPerson?.(p.id)
+                                  }
+                                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                                    hasD
+                                      ? 'bg-[#FAF4E8] border border-[#D4B982] text-[#1B1E23] hover:bg-[#F3E7CE]'
+                                      : 'text-[#1B1E23] hover:bg-[#F2F0EA]'
+                                  }`}
+                                  title={
+                                    hasD
+                                      ? `Open dossier for ${p.fullName}`
+                                      : `View ${p.fullName}`
+                                  }
+                                >
+                                  <span
+                                    className="w-2 h-2 rounded-full shrink-0"
+                                    style={{backgroundColor: p.colorOverride || p.color}}
+                                  />
+                                  <span>{p.fullName}</span>
+                                  {hasD && (
+                                    <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57] shrink-0" />
+                                  )}
+                                  <span className="font-mono-nums text-[#8A8F99]">
+                                    {formatLifeYears(p.birthYear, p.deathYear, {unknownDeath: '…'})}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                        {missingStopPeopleCount > 0 && (
+                          <p className="text-[11px] text-[#8A601E] bg-[#FFFBF2] border border-[#E2CFA8] rounded px-2.5 py-1.5">
+                            {missingStopPeopleCount}{' '}
+                            {missingStopPeopleCount === 1 ? 'person' : 'people'} on this stop{' '}
+                            {missingStopPeopleCount === 1 ? 'is' : 'are'} not in the currently
+                            loaded archive. Reconnect Gramps Web to display them.
+                          </p>
+                        )}
                       </div>
                     )}
 
@@ -852,11 +1193,22 @@ export function StoryView({
                           {activeStop.secondaryPlaceIds!.map((sid) => {
                             const sp = placeMap.get(sid);
                             if (!sp) return null;
+                            const hasD = activeDossierKeys.has(`place:${sid}`);
                             return (
-                              <span key={sid} className="inline-flex items-center gap-1.5">
+                              <button
+                                key={sid}
+                                type="button"
+                                onClick={() =>
+                                  onOpenDossier?.({kind: 'place', id: sid})
+                                }
+                                className="inline-flex items-center gap-1.5 hover:underline cursor-pointer"
+                              >
                                 <span className="w-2 h-2 rounded-full border border-dashed border-[#8A601E] bg-white" />
                                 <span>{sp.name}</span>
-                              </span>
+                                {hasD && (
+                                  <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57]" />
+                                )}
+                              </button>
                             );
                           })}
                         </div>
@@ -864,7 +1216,7 @@ export function StoryView({
                     )}
 
                     {activeStop.eventId && (
-                      <div className="pt-2 text-xs">
+                      <div className="pt-2 flex items-center gap-4 text-xs flex-wrap">
                         <button
                           type="button"
                           onClick={() => onInspectEvent(activeStop.eventId!)}
@@ -872,6 +1224,24 @@ export function StoryView({
                         >
                           View linked event details
                         </button>
+                        {onOpenDossier && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenDossier({kind: 'event', id: activeStop.eventId!})
+                            }
+                            className="text-[#7A5416] font-medium hover:underline inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            {activeDossierKeys.has(`event:${activeStop.eventId}`) && (
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57]" />
+                            )}
+                            <span>
+                              {activeDossierKeys.has(`event:${activeStop.eventId}`)
+                                ? 'Open event dossier'
+                                : 'Write event dossier'}
+                            </span>
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -921,7 +1291,27 @@ export function StoryView({
             /* Story Editor Mode */
             <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs">
               <div className="space-y-2.5 pb-4 border-b border-[#E4E1D9]">
-                <label className="block font-medium text-[#5C616B]">Story title</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block font-medium text-[#5C616B]">Story title</label>
+                  {onOpenDossier && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenDossier({kind: 'story', id: activeStory.id})}
+                      className={`h-6 px-2 rounded border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0 ${
+                        activeDossierKeys.has(`story:${activeStory.id}`)
+                          ? 'bg-[#FAF4E8] border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                          : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#FAF9F5]'
+                      }`}
+                      title="Open story dossier"
+                    >
+                      <BookOpen className="w-3 h-3" />
+                      <span>Dossier</span>
+                      {activeDossierKeys.has(`story:${activeStory.id}`) && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57]" aria-hidden="true" />
+                      )}
+                    </button>
+                  )}
+                </div>
                 <input
                   type="text"
                   value={activeStory.title}
@@ -937,23 +1327,99 @@ export function StoryView({
                 />
               </div>
 
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-sm text-[#1B1E23]">
-                    Stops ({activeStory.stops.length})
+              <div className="space-y-2 pb-4 border-b border-[#E4E1D9]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-sm text-[#1B1E23] inline-flex items-center gap-1.5">
+                    <GitBranch className="w-3.5 h-3.5 text-[#1E3A5F]" />
+                    <span>Story tree people ({storyTreePersonIds.length})</span>
                   </span>
                   <button
                     type="button"
-                    onClick={handleAddStop}
-                    className="h-7 px-2.5 rounded bg-[#1E3A5F] text-white font-medium inline-flex items-center gap-1 cursor-pointer"
+                    onClick={() => setStageView('tree')}
+                    className="text-[11px] font-medium text-[#1E3A5F] hover:underline cursor-pointer"
                   >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add stop</span>
+                    View tree
                   </button>
+                </div>
+                <p className="text-[11px] text-[#5C616B] leading-relaxed">
+                  {hasCustomStoryTree
+                    ? 'Using a custom saved cohort for this story.'
+                    : 'Not customized yet — currently mirroring your Tree tab list.'}
+                </p>
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  {onEditTreeInTab && (
+                    <button
+                      type="button"
+                      onClick={() => onEditTreeInTab(storyTreePersonIds)}
+                      className="h-7 px-2.5 rounded border border-[#1E3A5F] bg-[#EEF2F6] hover:bg-[#DCE4EE] text-[#1E3A5F] font-medium cursor-pointer"
+                    >
+                      Edit in Tree tab
+                    </button>
+                  )}
+                  {(defaultTreePersonIds?.length || 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        mutateStory((s) => ({
+                          ...s,
+                          treePersonIds: [...(defaultTreePersonIds || [])],
+                        }))
+                      }
+                      className="h-7 px-2.5 rounded border border-[#D8D4C9] bg-white hover:bg-[#FAF9F5] text-[#1B1E23] font-medium cursor-pointer"
+                    >
+                      Use Tree tab list ({defaultTreePersonIds?.length})
+                    </button>
+                  )}
+                  {hasCustomStoryTree && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        mutateStory((s) => ({
+                          ...s,
+                          treePersonIds: undefined,
+                        }))
+                      }
+                      className="h-7 px-2 rounded text-[#5C616B] hover:text-[#8C3B3B] cursor-pointer"
+                    >
+                      Clear custom
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-semibold text-sm text-[#1B1E23]">
+                    Stops ({activeStory.stops.length})
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleAddStop('map')}
+                      className="h-7 px-2 rounded bg-[#1E3A5F] hover:bg-[#172E4B] text-white font-medium inline-flex items-center gap-1 cursor-pointer"
+                      title="Add a Map & Timeline stop"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <MapIcon className="w-3 h-3" />
+                      <span>Map stop</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAddStop('tree')}
+                      className="h-7 px-2 rounded border border-[#1E3A5F] bg-[#EEF2F6] hover:bg-[#DCE4EE] text-[#1E3A5F] font-medium inline-flex items-center gap-1 cursor-pointer"
+                      title="Add a Family Tree stop"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <GitBranch className="w-3 h-3" />
+                      <span>Tree stop</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-1.5">
-                  {activeStory.stops.map((st, idx) => (
+                  {activeStory.stops.map((st, idx) => {
+                    const isTree = st.viewMode === 'tree';
+                    return (
                     <div
                       key={st.id}
                       onClick={() => setStopIndex(idx)}
@@ -963,9 +1429,20 @@ export function StoryView({
                           : 'bg-white border-[#E4E1D9] text-[#5C616B] hover:bg-[#FAF9F5]'
                       }`}
                     >
-                      <span className="truncate font-medium">
-                        <span className="font-mono-nums mr-1.5">{idx + 1}.</span>
-                        {st.title}
+                      <span className="truncate font-medium inline-flex items-center gap-1.5 min-w-0">
+                        <span className="font-mono-nums shrink-0">{idx + 1}.</span>
+                        {isTree ? (
+                          <GitBranch
+                            className="w-3 h-3 text-[#1E3A5F] shrink-0"
+                            aria-label="Tree stop"
+                          />
+                        ) : (
+                          <MapIcon
+                            className="w-3 h-3 text-[#5C616B] shrink-0"
+                            aria-label="Map stop"
+                          />
+                        )}
+                        <span className="truncate">{st.title}</span>
                       </span>
                       <div className="flex items-center gap-0.5 shrink-0">
                         <button
@@ -1003,14 +1480,47 @@ export function StoryView({
                         </button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 
               {activeStop && (
                 <div className="space-y-3 pt-4 border-t border-[#E4E1D9]">
-                  <div className="font-semibold text-sm text-[#1B1E23]">
-                    Editing stop {safeStopIndex + 1}
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="font-semibold text-sm text-[#1B1E23]">
+                      Editing stop {safeStopIndex + 1}
+                    </div>
+                    <div
+                      className="inline-flex items-center p-0.5 bg-[#F2F0EA] rounded-md text-[11px]"
+                      role="group"
+                      aria-label="Stop view"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleUpdateStop(safeStopIndex, {viewMode: 'map'})}
+                        className={`px-2 py-1 rounded font-medium inline-flex items-center gap-1 cursor-pointer ${
+                          (activeStop.viewMode || 'map') === 'map'
+                            ? 'bg-white text-[#1E3A5F] shadow-xs'
+                            : 'text-[#5C616B]'
+                        }`}
+                      >
+                        <MapIcon className="w-3 h-3" />
+                        <span>Map &amp; timeline</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleUpdateStop(safeStopIndex, {viewMode: 'tree'})}
+                        className={`px-2 py-1 rounded font-medium inline-flex items-center gap-1 cursor-pointer ${
+                          activeStop.viewMode === 'tree'
+                            ? 'bg-white text-[#1E3A5F] shadow-xs'
+                            : 'text-[#5C616B]'
+                        }`}
+                      >
+                        <GitBranch className="w-3 h-3" />
+                        <span>Family tree</span>
+                      </button>
+                    </div>
                   </div>
 
                   <div>
@@ -1031,7 +1541,7 @@ export function StoryView({
                           personIds: Array.from(
                             new Set([...(activeStop.personIds || []), ...ev.personIds])
                           ),
-                          yearLabel: ev.startDate.slice(0, 4),
+                          yearLabel: (ev.startDate || '').slice(0, 4),
                           title:
                             activeStop.title.startsWith('Stop ')
                               ? ev.title
@@ -1043,7 +1553,7 @@ export function StoryView({
                       <option value="">None (custom stop)</option>
                       {sortedEvents.map((ev) => (
                         <option key={ev.id} value={ev.id}>
-                          {ev.startDate.slice(0, 4)} · {ev.title}
+                          {(ev.startDate || '').slice(0, 4)} · {ev.title}
                         </option>
                       ))}
                     </select>
@@ -1141,7 +1651,10 @@ export function StoryView({
                         .filter((p) => !(activeStop.personIds || []).includes(p.id))
                         .map((p) => (
                           <option key={p.id} value={p.id}>
-                            {p.fullName} ({p.birthYear}–{p.deathYear ?? '…'})
+                            {p.fullName}
+                            {formatLifeYears(p.birthYear, p.deathYear, {unknownDeath: '…'})
+                              ? ` (${formatLifeYears(p.birthYear, p.deathYear, {unknownDeath: '…'})})`
+                              : ''}
                           </option>
                         ))}
                     </select>
@@ -1213,12 +1726,19 @@ export function StoryView({
 
                   <div>
                     <label className="block text-[#5C616B] mb-1">Story text</label>
-                    <textarea
+                    <MentionTextarea
                       rows={5}
                       value={activeStop.narrative}
-                      onChange={(e) =>
-                        handleUpdateStop(safeStopIndex, {narrative: e.target.value})
+                      onChange={(nextNarrative) =>
+                        handleUpdateStop(safeStopIndex, {narrative: nextNarrative})
                       }
+                      people={people}
+                      places={places}
+                      events={events}
+                      mediaList={grampsMedia}
+                      stories={stories}
+                      historicMaps={historicMaps}
+                      dossierKeys={activeDossierKeys}
                       placeholder="Write what happened here for your cousin or reader…"
                       className="w-full px-3 py-2 border border-[#D8D4C9] rounded-md leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]"
                     />
@@ -1461,6 +1981,38 @@ export function StoryView({
             </div>
           </div>
         </div>
+      )}
+      {activeStory && onSaveDossier && (
+        <StoryDossierDraftModal
+          open={draftModalOpen}
+          initialTab={draftModalTab}
+          story={activeStory}
+          people={people}
+          places={places}
+          events={events}
+          stories={stories}
+          historicMaps={historicMaps}
+          notesCatalog={notesCatalog || []}
+          grampsMedia={grampsMedia || []}
+          grampsSession={grampsSession || null}
+          dossiers={activeDossiers}
+          onSaveDossier={onSaveDossier}
+          onMarkReviewed={(key) => {
+            const d = activeDossiers[key];
+            if (!d) return;
+            onSaveDossier({...d, needsReview: false, updatedAt: new Date().toISOString()});
+          }}
+          onMarkAllReviewed={() => {
+            const now = new Date().toISOString();
+            for (const d of Object.values(activeDossiers)) {
+              if (d.needsReview) {
+                onSaveDossier({...d, needsReview: false, updatedAt: now});
+              }
+            }
+          }}
+          onOpenDossier={(t) => onOpenDossier?.(t)}
+          onClose={() => setDraftModalOpen(false)}
+        />
       )}
     </div>
   );

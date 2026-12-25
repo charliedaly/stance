@@ -26,6 +26,7 @@ export function GrampsMediaImage({
   const [src, setSrc] = useState<string | null>(media.url || null);
   const [loading, setLoading] = useState<boolean>(!media.url && Boolean(session));
   const [error, setError] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
 
   const rectKey = media.rect ? media.rect.join(',') : '';
 
@@ -148,7 +149,7 @@ export function GrampsMediaImage({
       cancelled = true;
       if (cachedObjUrl) URL.revokeObjectURL(cachedObjUrl);
     };
-  }, [media.id, media.url, rectKey, session]);
+  }, [media.id, media.url, rectKey, session, retryCount]);
 
   const isNonImage =
     Boolean(media.mime) &&
@@ -186,10 +187,22 @@ export function GrampsMediaImage({
   if (error || !src) {
     return (
       <div
-        className={`flex flex-col items-center justify-center gap-1 p-3 bg-[#FAF9F5] border border-dashed border-[#D8D4C9] text-[11px] text-[#8A8F99] text-center ${className}`}
+        className={`flex flex-col items-center justify-center gap-1.5 p-3 bg-[#FAF9F5] border border-dashed border-[#D8D4C9] text-[11px] text-[#8A8F99] text-center ${className}`}
       >
-        <ImageOff className="w-4 h-4" />
-        <span className="leading-snug">{error || 'Image unavailable'}</span>
+        <ImageOff className="w-4 h-4 shrink-0" />
+        <span className="leading-snug line-clamp-2">{error || 'Image unavailable'}</span>
+        {session && !media.url && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setRetryCount((c) => c + 1);
+            }}
+            className="mt-0.5 px-2 py-0.5 rounded border border-[#D8D4C9] bg-white hover:bg-[#EEF2F6] text-[10px] font-medium text-[#1E3A5F] cursor-pointer"
+          >
+            Retry
+          </button>
+        )}
       </div>
     );
   }

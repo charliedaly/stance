@@ -1,12 +1,14 @@
 import {useEffect, useRef, useState} from 'react';
 import L from 'leaflet';
-import {Crosshair, Layers, MapPin, X} from 'lucide-react';
+import {BookOpen, Crosshair, Layers, MapPin, X} from 'lucide-react';
 import type {HistoricMapLayer, Place} from '../types/genealogy';
 
 interface PlaceModalProps {
   place: Place;
   historicMaps: HistoricMapLayer[];
   isGrampsConnected: boolean;
+  hasDossier?: boolean;
+  onOpenDossier?: () => void;
   onSave: (updated: Place) => void;
   onClose: () => void;
 }
@@ -15,6 +17,8 @@ export function PlaceModal({
   place,
   historicMaps,
   isGrampsConnected,
+  hasDossier = false,
+  onOpenDossier,
   onSave,
   onClose,
 }: PlaceModalProps) {
@@ -216,14 +220,34 @@ export function PlaceModal({
               Click the map or drag the pin to position this place precisely.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 rounded text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#F7F6F2] cursor-pointer"
-            aria-label="Close"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenDossier && (
+              <button
+                type="button"
+                onClick={onOpenDossier}
+                className={`h-7 px-2.5 rounded-md border text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                  hasDossier
+                    ? 'bg-[#FAF4E8] border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                    : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#FAF9F5]'
+                }`}
+                title="Open place dossier"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Dossier</span>
+                {hasDossier && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57]" aria-hidden="true" />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#F7F6F2] cursor-pointer"
+              aria-label="Close"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <form onSubmit={handleSubmit} className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4 text-xs">

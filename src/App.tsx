@@ -11,6 +11,8 @@ import {
 } from 'lucide-react';
 import type {
   AtlasLayout,
+  DossierTarget,
+  EntityDossier,
   GenealogyDataset,
   GrampsNote,
   GrampsSession,
@@ -22,29 +24,48 @@ import type {
   Place,
   HistoricalMilestone,
   Story,
+  TreeViewPrefs,
   UserRole,
   ViewTab,
+  WorkspacePrefs,
 } from './types/genealogy';
 import {
+  deleteDossierFromGramps,
   deleteEventFromGramps,
   deleteStoryFromGramps,
+  DOSSIER_NOTE_TYPE,
+  extractDossiersFromNotes,
   extractHistoryMilestonesFromNotes,
   extractStoriesFromNotes,
+  extractWorkspaceStateFromNotes,
+  fetchFromGrampsWeb,
   HISTORY_NOTE_TYPE,
   clearSavedGrampsSession,
+  loadSavedGrampsPrefs,
   loadSavedGrampsSession,
   refreshGrampsAccessToken,
+  saveDossierToGramps,
   saveEventToGramps,
+  saveGrampsPrefs,
   saveHistoryMilestonesToGramps,
   saveMediaToGramps,
   saveNoteToGramps,
   savePersonToGramps,
   savePlaceToGramps,
   saveStoryToGramps,
+  saveWorkspaceStateToGramps,
   STORY_NOTE_TYPE,
   syncMediaLinkInGramps,
   syncPersonNoteLinkInGramps,
+  WORKSPACE_NOTE_TYPE,
 } from './services/grampsClient';
+import {
+  clearCachedDataset,
+  loadCachedDataset,
+  saveCachedDataset,
+} from './services/datasetCache';
+import {buildWrittenDossierKeySet} from './utils/dossierMentions';
+import {DossierDrawer} from './components/DossierDrawer';
 import type {DraftNoteItem} from './components/NotesEditor';
 import {MediaInspector, type SaveMediaPayload} from './components/MediaInspector';
 import {
@@ -77,10 +98,85 @@ const STORAGE_MAPS_KEY = 'chronoatlas_custom_maps_v1';
 const STORAGE_LAYOUT_KEY = 'chronoatlas_layout_v1';
 const STORAGE_STORIES_KEY = 'chronoatlas_stories_v1';
 const STORAGE_ACTIVE_PEOPLE_KEY = 'chronoatlas_active_people_v1';
+const STORAGE_TREE_PEOPLE_KEY = 'chronoatlas_tree_people_v1';
 const STORAGE_PENDING_KEY = 'chronoatlas_pending_changes_v1';
 const STORAGE_VIEW_STATE_KEY = 'chronoatlas_session_view_v1';
 const STORAGE_HISTORY_PACKS_KEY = 'chronoatlas_history_packs_v1';
 const STORAGE_CUSTOM_HISTORY_KEY = 'chronoatlas_custom_history_v1';
+const STORAGE_TREE_PREFS_KEY = 'chronoatlas_tree_prefs_v1';
+const STORAGE_SHOW_HISTORY_KEY = 'chronoatlas_show_history_v1';
+const STORAGE_ATLAS_OVERLAY_KEY = 'chronoatlas_atlas_overlay_v1';
+const STORAGE_DOSSIERS_KEY = 'chronoatlas_dossiers_v1';
+
+const DEFAULT_TREE_PREFS: TreeViewPrefs = {
+  layoutMode: 'generations',
+  colorMode: 'surname',
+  scopeMode: 'selected',
+  includeDescendants: false,
+  lensEnabled: true,
+};
+
+function loadInitialTreePrefs(): TreeViewPrefs {
+  try {
+    const raw = localStorage.getItem(STORAGE_TREE_PREFS_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<TreeViewPrefs>;
+      return {
+        layoutMode:
+          p.layoutMode === 'generations' || p.layoutMode === 'radial' || p.layoutMode === 'force'
+            ? p.layoutMode
+            : DEFAULT_TREE_PREFS.layoutMode,
+        colorMode:
+          p.colorMode === 'surname' ||
+          p.colorMode === 'religion' ||
+          p.colorMode === 'branch' ||
+          p.colorMode === 'generation'
+            ? p.colorMode
+            : DEFAULT_TREE_PREFS.colorMode,
+        scopeMode:
+          p.scopeMode === 'all' || p.scopeMode === 'selected' || p.scopeMode === 'path'
+            ? p.scopeMode
+            : DEFAULT_TREE_PREFS.scopeMode,
+        includeDescendants:
+          typeof p.includeDescendants === 'boolean'
+            ? p.includeDescendants
+            : DEFAULT_TREE_PREFS.includeDescendants,
+        lensEnabled:
+          typeof p.lensEnabled === 'boolean' ? p.lensEnabled : DEFAULT_TREE_PREFS.lensEnabled,
+      };
+    }
+  } catch {
+    // ignore invalid cache
+  }
+  return DEFAULT_TREE_PREFS;
+}
+
+function loadInitialShowHistorical(): boolean {
+  try {
+    const raw = localStorage.getItem(STORAGE_SHOW_HISTORY_KEY);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    // Migrate from existing LinearTimeline prefs on first upgrade
+    const legacy = localStorage.getItem('chronoatlas_timeline_prefs_v1');
+    if (legacy) {
+      const parsed = JSON.parse(legacy) as {showHistorical?: unknown};
+      if (typeof parsed.showHistorical === 'boolean') return parsed.showHistorical;
+    }
+  } catch {
+    // ignore invalid cache
+  }
+  return true;
+}
+
+function loadInitialAtlasOverlayMode(): string {
+  try {
+    const raw = localStorage.getItem(STORAGE_ATLAS_OVERLAY_KEY);
+    if (raw && raw.trim()) return raw;
+  } catch {
+    // ignore invalid cache
+  }
+  return 'auto';
+}
 
 function loadInitialHistoryPacks(): HistoryPackPrefs {
   try {
@@ -281,6 +377,19 @@ function loadLayoutPrefs(): SavedLayoutPrefs {
   return DEFAULT_LAYOUT;
 }
 
+function loadInitialDossiers(): Record<string, EntityDossier> {
+  try {
+    const raw = localStorage.getItem(STORAGE_DOSSIERS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, EntityDossier>;
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
 function loadInitialStories(): Story[] {
   try {
     const raw = localStorage.getItem(STORAGE_STORIES_KEY);
@@ -341,6 +450,25 @@ function loadInitialActivePersonIds(ds: GenealogyDataset): string[] {
     .map((p) => p.id);
 }
 
+function loadInitialTreePersonIds(
+  ds: GenealogyDataset,
+  fallbackActive: string[]
+): string[] {
+  const validSet = new Set(ds.people.map((p) => p.id));
+  try {
+    const raw = localStorage.getItem(STORAGE_TREE_PEOPLE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as string[];
+      if (Array.isArray(parsed)) {
+        return parsed.filter((id) => validSet.has(id));
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return fallbackActive;
+}
+
 export default function App() {
   const initialDataset = useMemo(loadInitialDataset, []);
   const [dataset, setDataset] = useState<GenealogyDataset>(initialDataset);
@@ -352,9 +480,38 @@ export default function App() {
   useEffect(() => {
     storiesRef.current = stories;
   }, [stories]);
+  const [dossiers, setDossiers] = useState<Record<string, EntityDossier>>(
+    loadInitialDossiers
+  );
+  const dossiersRef = useRef<Record<string, EntityDossier>>(dossiers);
+  useEffect(() => {
+    dossiersRef.current = dossiers;
+  }, [dossiers]);
+  const dossierSaveTimersRef = useRef<Map<string, number>>(new Map());
+  const dossierKeys = useMemo(() => buildWrittenDossierKeySet(dossiers), [dossiers]);
+  const [dossierStack, setDossierStack] = useState<DossierTarget[]>([]);
+  const [storyJumpRequest, setStoryJumpRequest] = useState<{
+    storyId: string;
+    stopIndex: number;
+    nonce: number;
+  } | null>(null);
+  const handleOpenDossier = useCallback((target: DossierTarget) => {
+    setDossierStack([target]);
+  }, []);
+  const handleNavigateDossier = useCallback((target: DossierTarget) => {
+    setDossierStack((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && last.kind === target.kind && last.id === target.id) return prev;
+      return [...prev, target];
+    });
+  }, []);
   const [historyPacks, setHistoryPacks] = useState<HistoryPackPrefs>(
     loadInitialHistoryPacks
   );
+  const [showHistoricalTimeline, setShowHistoricalTimeline] = useState<boolean>(
+    loadInitialShowHistorical
+  );
+  const [treePrefs, setTreePrefs] = useState<TreeViewPrefs>(loadInitialTreePrefs);
   const [customMilestones, setCustomMilestones] = useState<HistoricalMilestone[]>(
     loadInitialCustomMilestones
   );
@@ -364,6 +521,17 @@ export default function App() {
     historyNoteHandleRef.current = historyNoteHandle;
   }, [historyNoteHandle]);
   const historySaveTimerRef = useRef<number | null>(null);
+  const [workspaceNoteHandle, setWorkspaceNoteHandle] = useState<string | null>(() =>
+    extractWorkspaceStateFromNotes(initialDataset.notesCatalog).noteHandle
+  );
+  const workspaceNoteHandleRef = useRef<string | null>(workspaceNoteHandle);
+  useEffect(() => {
+    workspaceNoteHandleRef.current = workspaceNoteHandle;
+  }, [workspaceNoteHandle]);
+  const workspaceSaveTimerRef = useRef<number | null>(null);
+  const skipNextWorkspaceSyncRef = useRef(true);
+  const workspaceReadyToSyncRef = useRef(false);
+  const oversizedMapWarnedRef = useRef(false);
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_HISTORY_PACKS_KEY, JSON.stringify(historyPacks));
@@ -371,6 +539,23 @@ export default function App() {
       // ignore storage quota errors
     }
   }, [historyPacks]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_SHOW_HISTORY_KEY,
+        String(showHistoricalTimeline)
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [showHistoricalTimeline]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_TREE_PREFS_KEY, JSON.stringify(treePrefs));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [treePrefs]);
   useEffect(() => {
     try {
       localStorage.setItem(
@@ -467,13 +652,139 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, [toast]);
 
+  const isDemoDataset = (ds: GenealogyDataset): boolean =>
+    ds.sourceLabel === SAMPLE_DATASET.sourceLabel;
+  const datasetRef = useRef<GenealogyDataset>(dataset);
+  useEffect(() => {
+    datasetRef.current = dataset;
+  }, [dataset]);
+  const expectSavedArchiveRef = useRef<boolean>(
+    isDemoDataset(initialDataset) &&
+      Boolean(loadSavedGrampsSession() || loadSavedGrampsPrefs()?.wasConnected)
+  );
+  const idbHydrateDoneRef = useRef<boolean>(!isDemoDataset(initialDataset));
+  const [idbHydrated, setIdbHydrated] = useState<boolean>(!isDemoDataset(initialDataset));
+
+  // If localStorage couldn't hold a large Gramps tree (5MB quota), restore from IndexedDB
+  useEffect(() => {
+    if (!isDemoDataset(initialDataset)) return;
+    let cancelled = false;
+    loadCachedDataset().then((cached) => {
+      if (cancelled) return;
+      idbHydrateDoneRef.current = true;
+      setIdbHydrated(true);
+      if (!cached) return;
+      // Don't clobber a freshly synced live session
+      if (!isDemoDataset(datasetRef.current)) return;
+      const validIds = new Set(cached.people.map((p) => p.id));
+      let nextActive: string[] = [];
+      let nextTree: string[] = [];
+      let savedAnchor = '';
+      let savedEventId: string | null | undefined;
+      try {
+        const rawA = localStorage.getItem(STORAGE_ACTIVE_PEOPLE_KEY);
+        if (rawA) {
+          const parsed = JSON.parse(rawA);
+          if (Array.isArray(parsed)) nextActive = parsed.filter((id) => validIds.has(id));
+        }
+        const rawT = localStorage.getItem(STORAGE_TREE_PEOPLE_KEY);
+        if (rawT) {
+          const parsed = JSON.parse(rawT);
+          if (Array.isArray(parsed)) nextTree = parsed.filter((id) => validIds.has(id));
+        }
+        const rawV = localStorage.getItem(STORAGE_VIEW_STATE_KEY);
+        if (rawV) {
+          const parsed = JSON.parse(rawV) as Partial<SavedViewState>;
+          if (typeof parsed.anchorPersonId === 'string' && validIds.has(parsed.anchorPersonId)) {
+            savedAnchor = parsed.anchorPersonId;
+          }
+          if (
+            parsed.selectedEventId === null ||
+            (typeof parsed.selectedEventId === 'string' &&
+              cached.events.some((ev) => ev.id === parsed.selectedEventId))
+          ) {
+            savedEventId = parsed.selectedEventId;
+          }
+        }
+      } catch {
+        // ignore
+      }
+      const grampsStories = extractStoriesFromNotes(cached.notesCatalog);
+      if (grampsStories.length > 0) {
+        const grampsIds = new Set(grampsStories.map((s) => s.id));
+        const localOnly = storiesRef.current.filter(
+          (s) => !grampsIds.has(s.id) && s.id !== 'story-london-walk'
+        );
+        setStories([...grampsStories, ...localOnly]);
+      }
+      const grampsDossiers = extractDossiersFromNotes(cached.notesCatalog);
+      if (Object.keys(grampsDossiers).length > 0) {
+        setDossiers((prev) => ({...prev, ...grampsDossiers}));
+      }
+      const grampsHistory = extractHistoryMilestonesFromNotes(cached.notesCatalog);
+      if (grampsHistory.noteHandle) {
+        setHistoryNoteHandle(grampsHistory.noteHandle);
+        setCustomMilestones(grampsHistory.milestones);
+      }
+      const ws = extractWorkspaceStateFromNotes(cached.notesCatalog);
+      if (ws.noteHandle) setWorkspaceNoteHandle(ws.noteHandle);
+      if (ws.customMaps) {
+        setCustomMaps((prev) => {
+          const remoteIds = new Set(ws.customMaps!.map((m) => m.id));
+          const localOversized = prev.filter(
+            (m) =>
+              !remoteIds.has(m.id) &&
+              typeof m.imageUrl === 'string' &&
+              m.imageUrl.startsWith('data:') &&
+              !m.tileUrlTemplate
+          );
+          return [...ws.customMaps!, ...localOversized];
+        });
+      }
+      if (nextActive.length === 0 && ws.activePersonIds) {
+        nextActive = ws.activePersonIds.filter((id) => validIds.has(id));
+      }
+      if (nextActive.length === 0) {
+        const eventCounts = new Map<string, number>();
+        for (const ev of cached.events) {
+          for (const pid of ev.personIds) {
+            eventCounts.set(pid, (eventCounts.get(pid) || 0) + 1);
+          }
+        }
+        nextActive = [...cached.people]
+          .sort((a, b) => (eventCounts.get(b.id) || 0) - (eventCounts.get(a.id) || 0))
+          .slice(0, 3)
+          .map((p) => p.id);
+      }
+      if (nextTree.length === 0 && ws.treePersonIds) {
+        nextTree = ws.treePersonIds.filter((id) => validIds.has(id));
+      }
+      skipNextWorkspaceSyncRef.current = true;
+      setDataset(cached);
+      if (nextActive.length > 0) setActivePersonIds(nextActive);
+      if (nextTree.length > 0) setTreePersonIds(nextTree);
+      setAnchorPersonId(
+        savedAnchor || nextActive[0] || cached.people[0]?.id || ''
+      );
+      setSelectedEventId(
+        savedEventId !== undefined ? savedEventId : cached.events[0]?.id || null
+      );
+      if (grampsSessionRef.current) {
+        workspaceReadyToSyncRef.current = true;
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialDataset]);
+
   // Auto-reconnect on reload when user explicitly opted in to saving a refresh token
   useEffect(() => {
     const saved = loadSavedGrampsSession();
     if (!saved || grampsSessionRef.current) return;
     let cancelled = false;
     refreshGrampsAccessToken(saved.baseUrl, saved.refreshToken)
-      .then((freshToken) => {
+      .then(async (freshToken) => {
         if (cancelled) return;
         const restored: GrampsSession = {
           baseUrl: saved.baseUrl,
@@ -483,18 +794,71 @@ export default function App() {
         };
         grampsSessionRef.current = restored;
         setGrampsSession(restored);
+
+        // If our local cache missed (still on demo sample), pull the real Gramps archive right away
+        // and do NOT enable workspace sync until the real archive is loaded.
+        const currentIsDemo = isDemoDataset(datasetRef.current);
+        if (currentIsDemo) {
+          const cached = await loadCachedDataset();
+          if (cancelled) return;
+          if (cached) {
+            handleLoadDataset(cached, restored);
+            showToast('ok', 'Reconnected to Gramps Web automatically.');
+            return;
+          }
+          try {
+            showToast('ok', 'Reconnected to Gramps Web — restoring your archive…');
+            const freshDs = await fetchFromGrampsWeb(
+              restored.baseUrl,
+              restored.token,
+              () => {},
+              restored.refreshToken,
+              (nextTok) => {
+                restored.token = nextTok;
+                restored.lastRefreshedAt = Date.now();
+              }
+            );
+            if (cancelled) return;
+            handleLoadDataset(freshDs, restored);
+            showToast('ok', 'Restored your Gramps Web archive.');
+          } catch (err) {
+            if (cancelled) return;
+            const msg = err instanceof Error ? err.message : 'Unable to fetch Gramps archive.';
+            showToast('err', `Reconnected, but couldn't load archive — ${msg}`);
+          }
+          return;
+        }
+
+        workspaceReadyToSyncRef.current = true;
+        skipNextWorkspaceSyncRef.current = false;
         showToast('ok', 'Reconnected to Gramps Web automatically.');
       })
       .catch((err) => {
         if (cancelled) return;
-        const msg = err instanceof Error ? err.message : '';
+        const msg = err instanceof Error ? err.message : 'Unable to reach Gramps Web.';
         if (/401|403|rejected/i.test(msg)) {
           clearSavedGrampsSession();
+          const prefs = loadSavedGrampsPrefs();
+          if (prefs) {
+            saveGrampsPrefs({...prefs, wasConnected: false});
+          }
+          showToast(
+            'err',
+            'Saved Gramps sign-in expired — please reconnect.',
+            {label: 'Reconnect', onAction: () => setShowGrampsModal(true)}
+          );
+        } else {
+          showToast(
+            'err',
+            `Couldn't auto-reconnect to Gramps Web — ${msg}`,
+            {label: 'Reconnect', onAction: () => setShowGrampsModal(true)}
+          );
         }
       });
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showToast]);
 
   // Proactively refresh Gramps access token every 12 minutes while a refresh token is held in memory
@@ -537,8 +901,15 @@ export default function App() {
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
-  const [activePersonIds, setActivePersonIds] = useState<string[]>(() =>
-    loadInitialActivePersonIds(initialDataset)
+  const initialActivePersonIds = useMemo(
+    () => loadInitialActivePersonIds(initialDataset),
+    [initialDataset]
+  );
+  const [activePersonIds, setActivePersonIds] = useState<string[]>(
+    initialActivePersonIds
+  );
+  const [treePersonIds, setTreePersonIds] = useState<string[]>(() =>
+    loadInitialTreePersonIds(initialDataset, initialActivePersonIds)
   );
 
   const [anchorPersonId, setAnchorPersonId] = useState<string>(
@@ -550,6 +921,7 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (!idbHydrated) return;
     try {
       const state: SavedViewState = {
         activeTab,
@@ -560,7 +932,7 @@ export default function App() {
     } catch {
       // ignore storage quota errors
     }
-  }, [activeTab, anchorPersonId, selectedEventId]);
+  }, [activeTab, anchorPersonId, selectedEventId, idbHydrated]);
 
   const [inspectedEventId, setInspectedEventId] = useState<string | null>(null);
   const [inspectedPersonId, setInspectedPersonId] = useState<string | null>(null);
@@ -570,7 +942,16 @@ export default function App() {
     personId: string;
     nonce: number;
   } | null>(null);
-  const [atlasOverlayMode, setAtlasOverlayMode] = useState<string>('auto');
+  const [atlasOverlayMode, setAtlasOverlayMode] = useState<string>(
+    loadInitialAtlasOverlayMode
+  );
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_ATLAS_OVERLAY_KEY, atlasOverlayMode);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [atlasOverlayMode]);
   const [focusMapLayerRequest, setFocusMapLayerRequest] = useState<{
     layerId: string;
     nonce: number;
@@ -593,6 +974,11 @@ export default function App() {
   );
 
   useEffect(() => {
+    // Wait until IndexedDB hydration check finishes before overwriting persisted dataset cache
+    if (!idbHydrated && isDemoDataset(dataset)) return;
+    if (!isDemoDataset(dataset)) {
+      saveCachedDataset(dataset);
+    }
     try {
       localStorage.setItem(STORAGE_DATASET_KEY, JSON.stringify(dataset));
     } catch {
@@ -606,10 +992,10 @@ export default function App() {
         };
         localStorage.setItem(STORAGE_DATASET_KEY, JSON.stringify(slimmed));
       } catch {
-        // Still over browser storage quota (very large tree); live session continues unaffected
+        // Larger than 5MB localStorage quota; IndexedDB above holds the full archive offline
       }
     }
-  }, [dataset]);
+  }, [dataset, idbHydrated]);
 
   useEffect(() => {
     try {
@@ -618,6 +1004,14 @@ export default function App() {
       // ignore storage quota errors
     }
   }, [stories]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_DOSSIERS_KEY, JSON.stringify(dossiers));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [dossiers]);
 
   useEffect(() => {
     try {
@@ -641,6 +1035,7 @@ export default function App() {
   }, [atlasLayout, swapped, splitRatio]);
 
   useEffect(() => {
+    if (!idbHydrated) return;
     try {
       localStorage.setItem(
         STORAGE_ACTIVE_PEOPLE_KEY,
@@ -649,7 +1044,19 @@ export default function App() {
     } catch {
       // ignore
     }
-  }, [activePersonIds]);
+  }, [activePersonIds, idbHydrated]);
+
+  useEffect(() => {
+    if (!idbHydrated) return;
+    try {
+      localStorage.setItem(
+        STORAGE_TREE_PEOPLE_KEY,
+        JSON.stringify(treePersonIds)
+      );
+    } catch {
+      // ignore
+    }
+  }, [treePersonIds, idbHydrated]);
 
   useEffect(() => {
     try {
@@ -1222,6 +1629,27 @@ export default function App() {
             );
             setHistoryNoteHandle(savedHandle);
             succeeded++;
+          } else if (chg.kind === 'workspace-save') {
+            const wp = chg.payload as {
+              activePersonIds: string[];
+              treePersonIds?: string[];
+              customMaps: HistoricMapLayer[];
+              prefs?: WorkspacePrefs;
+              noteHandle: string | null;
+            };
+            const result = await saveWorkspaceStateToGramps(
+              session,
+              {
+                activePersonIds: wp.activePersonIds,
+                treePersonIds: wp.treePersonIds,
+                customMaps: wp.customMaps,
+                prefs: wp.prefs,
+              },
+              wp.noteHandle || workspaceNoteHandleRef.current,
+              handleTokenRefreshed
+            );
+            setWorkspaceNoteHandle(result.noteHandle);
+            succeeded++;
           }
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Sync failed.';
@@ -1646,6 +2074,102 @@ export default function App() {
     [enqueuePendingChange, handleTokenRefreshed, showToast]
   );
 
+  const handleSaveDossier = useCallback(
+    (dossier: EntityDossier) => {
+      setDossiers((prev) => {
+        const next = {...prev, [dossier.key]: dossier};
+        dossiersRef.current = next;
+        return next;
+      });
+      const session = grampsSessionRef.current;
+      if (!session) return;
+      const existingTimer = dossierSaveTimersRef.current.get(dossier.key);
+      if (existingTimer) window.clearTimeout(existingTimer);
+      const timerId = window.setTimeout(() => {
+        dossierSaveTimersRef.current.delete(dossier.key);
+        const currentSession = grampsSessionRef.current;
+        const latest = dossiersRef.current[dossier.key] || dossier;
+        if (!currentSession) return;
+        saveDossierToGramps(currentSession, latest, handleTokenRefreshed)
+          .then((saved) => {
+            if (saved.grampsNoteHandle) {
+              setDossiers((curr) =>
+                curr[saved.key]
+                  ? {
+                      ...curr,
+                      [saved.key]: {
+                        ...curr[saved.key],
+                        grampsNoteHandle: saved.grampsNoteHandle,
+                      },
+                    }
+                  : curr
+              );
+              const {grampsNoteHandle: _h, ...payload} = saved;
+              void _h;
+              setDataset((prevDs) => {
+                const catalog = prevDs.notesCatalog || [];
+                const noteEntry: GrampsNote = {
+                  id: saved.grampsNoteHandle!,
+                  type: DOSSIER_NOTE_TYPE,
+                  text: JSON.stringify(
+                    {schema: 'chronoatlas-dossier-v1', dossier: payload},
+                    null,
+                    2
+                  ),
+                  private: false,
+                };
+                const idx = catalog.findIndex((n) => n.id === noteEntry.id);
+                return {
+                  ...prevDs,
+                  notesCatalog:
+                    idx >= 0
+                      ? catalog.map((n, i) => (i === idx ? noteEntry : n))
+                      : [...catalog, noteEntry],
+                };
+              });
+            }
+          })
+          .catch((err) => {
+            const message =
+              err instanceof Error ? err.message : 'Dossier sync failed.';
+            showToast('err', `Dossier saved locally — ${message}`);
+          });
+      }, 900);
+      dossierSaveTimersRef.current.set(dossier.key, timerId);
+    },
+    [handleTokenRefreshed, showToast]
+  );
+
+  const handleDeleteDossier = useCallback(
+    (key: string) => {
+      const existing = dossiersRef.current[key];
+      const pendingTimer = dossierSaveTimersRef.current.get(key);
+      if (pendingTimer) {
+        window.clearTimeout(pendingTimer);
+        dossierSaveTimersRef.current.delete(key);
+      }
+      setDossiers((prev) => {
+        const next = {...prev};
+        delete next[key];
+        dossiersRef.current = next;
+        return next;
+      });
+      const session = grampsSessionRef.current;
+      if (session && existing?.grampsNoteHandle) {
+        deleteDossierFromGramps(
+          session,
+          existing.grampsNoteHandle,
+          handleTokenRefreshed
+        ).catch((err) => {
+          const message =
+            err instanceof Error ? err.message : 'Dossier delete failed.';
+          showToast('err', `Removed locally — ${message}`);
+        });
+      }
+    },
+    [handleTokenRefreshed, showToast]
+  );
+
   const handleLoadDataset = (
     nextDataset: GenealogyDataset,
     session?: GrampsSession
@@ -1664,6 +2188,12 @@ export default function App() {
     } else if (grampsStories.length > 0) {
       setStories(grampsStories);
     }
+    const grampsDossiers = extractDossiersFromNotes(nextDataset.notesCatalog);
+    if (session) {
+      setDossiers((prev) => ({...prev, ...grampsDossiers}));
+    } else if (Object.keys(grampsDossiers).length > 0) {
+      setDossiers(grampsDossiers);
+    }
     const grampsHistory = extractHistoryMilestonesFromNotes(
       nextDataset.notesCatalog
     );
@@ -1673,9 +2203,33 @@ export default function App() {
     } else if (!session) {
       setHistoryNoteHandle(null);
     }
+    const grampsWorkspace = extractWorkspaceStateFromNotes(
+      nextDataset.notesCatalog
+    );
     const validIds = new Set(nextDataset.people.map((p) => p.id));
+    if (grampsWorkspace.noteHandle) {
+      setWorkspaceNoteHandle(grampsWorkspace.noteHandle);
+      if (grampsWorkspace.customMaps) {
+        setCustomMaps((prev) => {
+          const remoteIds = new Set(grampsWorkspace.customMaps!.map((m) => m.id));
+          const localOversized = prev.filter(
+            (m) =>
+              !remoteIds.has(m.id) &&
+              typeof m.imageUrl === 'string' &&
+              m.imageUrl.startsWith('data:') &&
+              !m.tileUrlTemplate
+          );
+          return [...grampsWorkspace.customMaps!, ...localOversized];
+        });
+      }
+    } else if (!session) {
+      setWorkspaceNoteHandle(null);
+    }
+    const remoteActive = grampsWorkspace.activePersonIds
+      ? grampsWorkspace.activePersonIds.filter((id) => validIds.has(id))
+      : [];
     const preserved = activePersonIds.filter((id) => validIds.has(id));
-    let nextActive = preserved;
+    let nextActive = remoteActive.length > 0 ? remoteActive : preserved;
     if (nextActive.length === 0) {
       const eventCounts = new Map<string, number>();
       for (const ev of nextDataset.events) {
@@ -1688,7 +2242,30 @@ export default function App() {
         .slice(0, 3)
         .map((p) => p.id);
     }
+    const remoteTree = Array.isArray(grampsWorkspace.treePersonIds)
+      ? grampsWorkspace.treePersonIds.filter((id) => validIds.has(id))
+      : null;
+    const preservedTree = treePersonIds.filter((id) => validIds.has(id));
+    const nextTree =
+      remoteTree !== null
+        ? remoteTree
+        : preservedTree.length > 0
+        ? preservedTree
+        : nextActive;
+    if (grampsWorkspace.prefs) {
+      const rp = grampsWorkspace.prefs;
+      if (rp.activeTab) setActiveTab(rp.activeTab);
+      if (rp.historyPacks) setHistoryPacks(rp.historyPacks);
+      if (typeof rp.showHistoricalTimeline === 'boolean') {
+        setShowHistoricalTimeline(rp.showHistoricalTimeline);
+      }
+      if (rp.atlasOverlayMode) setAtlasOverlayMode(rp.atlasOverlayMode);
+      if (rp.tree) setTreePrefs(rp.tree);
+    }
+    skipNextWorkspaceSyncRef.current = true;
+    workspaceReadyToSyncRef.current = Boolean(session);
     setActivePersonIds(nextActive);
+    setTreePersonIds(nextTree);
     setAnchorPersonId((prev) =>
       prev && validIds.has(prev) ? prev : nextActive[0] || ''
     );
@@ -1699,20 +2276,152 @@ export default function App() {
     );
   };
 
+  useEffect(() => {
+    if (!workspaceReadyToSyncRef.current) return;
+    if (skipNextWorkspaceSyncRef.current) {
+      skipNextWorkspaceSyncRef.current = false;
+      return;
+    }
+    const session = grampsSessionRef.current;
+    if (!session) return;
+
+    if (workspaceSaveTimerRef.current !== null) {
+      window.clearTimeout(workspaceSaveTimerRef.current);
+    }
+    const snapshotActive = [...activePersonIds];
+    const snapshotTree = [...treePersonIds];
+    const snapshotMaps = [...customMaps];
+    const snapshotPrefs: WorkspacePrefs = {
+      activeTab,
+      historyPacks,
+      showHistoricalTimeline,
+      atlasOverlayMode,
+      tree: treePrefs,
+    };
+    workspaceSaveTimerRef.current = window.setTimeout(() => {
+      const currentSession = grampsSessionRef.current;
+      if (!currentSession) return;
+      saveWorkspaceStateToGramps(
+        currentSession,
+        {
+          activePersonIds: snapshotActive,
+          treePersonIds: snapshotTree,
+          customMaps: snapshotMaps,
+          prefs: snapshotPrefs,
+        },
+        workspaceNoteHandleRef.current,
+        handleTokenRefreshed
+      )
+        .then(({noteHandle, skippedMaps, serialized}) => {
+          setWorkspaceNoteHandle(noteHandle);
+          setDataset((prevDs) => {
+            const catalog = prevDs.notesCatalog || [];
+            const noteEntry: GrampsNote = {
+              id: noteHandle,
+              type: WORKSPACE_NOTE_TYPE,
+              text: serialized,
+              private: false,
+            };
+            const idx = catalog.findIndex((n) => n.id === noteHandle);
+            return {
+              ...prevDs,
+              notesCatalog:
+                idx >= 0
+                  ? catalog.map((n, i) => (i === idx ? noteEntry : n))
+                  : [...catalog, noteEntry],
+            };
+          });
+          if (skippedMaps > 0 && !oversizedMapWarnedRef.current) {
+            oversizedMapWarnedRef.current = true;
+            showToast(
+              'ok',
+              `Workspace synced to Gramps (${skippedMaps} large uploaded map image kept local only).`
+            );
+          }
+        })
+        .catch((err) => {
+          const message =
+            err instanceof Error ? err.message : 'Workspace note sync failed.';
+          enqueuePendingChange({
+            kind: 'workspace-save',
+            label: 'Workspace (people, maps & settings)',
+            error: message,
+            payload: {
+              activePersonIds: snapshotActive,
+              treePersonIds: snapshotTree,
+              customMaps: snapshotMaps,
+              prefs: snapshotPrefs,
+              noteHandle: workspaceNoteHandleRef.current,
+            },
+          });
+        });
+    }, 1200);
+  }, [
+    activePersonIds,
+    treePersonIds,
+    customMaps,
+    activeTab,
+    historyPacks,
+    showHistoricalTimeline,
+    atlasOverlayMode,
+    treePrefs,
+    enqueuePendingChange,
+    handleTokenRefreshed,
+    showToast,
+  ]);
+
   const handleResetSample = () => {
     for (const id of storySaveTimersRef.current.values()) {
       window.clearTimeout(id);
     }
     storySaveTimersRef.current.clear();
+    if (workspaceSaveTimerRef.current !== null) {
+      window.clearTimeout(workspaceSaveTimerRef.current);
+      workspaceSaveTimerRef.current = null;
+    }
+    workspaceReadyToSyncRef.current = false;
+    skipNextWorkspaceSyncRef.current = true;
+    setWorkspaceNoteHandle(null);
     clearSavedGrampsSession();
+    clearCachedDataset();
+    const prevGrampsPrefs = loadSavedGrampsPrefs();
+    if (prevGrampsPrefs) {
+      saveGrampsPrefs({...prevGrampsPrefs, wasConnected: false});
+    }
     setDataset(SAMPLE_DATASET);
     setGrampsSession(null);
     setPendingChanges([]);
     setActivePersonIds(['I0001', 'I0002', 'I0003', 'I0009']);
+    setTreePersonIds(['I0001', 'I0002', 'I0003', 'I0009']);
     setAnchorPersonId('I0001');
     setSelectedEventId('E006');
     setStories(SAMPLE_STORIES);
   };
+
+  const handleSaveTreeToStory = useCallback(
+    (storyId: string, personIds: string[]) => {
+      const target = storiesRef.current.find((s) => s.id === storyId);
+      if (!target) return;
+      const uniqueIds = Array.from(new Set(personIds));
+      handleUpdateStories(
+        storiesRef.current.map((s) =>
+          s.id === storyId ? {...s, treePersonIds: uniqueIds} : s
+        )
+      );
+      showToast(
+        'ok',
+        `Saved ${uniqueIds.length} ${uniqueIds.length === 1 ? 'person' : 'people'} to "${target.title}".`
+      );
+    },
+    [handleUpdateStories, showToast]
+  );
+
+  const handleEditStoryTreeInTab = useCallback((personIds: string[]) => {
+    if (personIds.length > 0) {
+      setTreePersonIds(Array.from(new Set(personIds)));
+    }
+    setActiveTab('tree');
+  }, []);
 
   const handlePublishHistoricMap = (layer: HistoricMapLayer) => {
     setCustomMaps((prev) => [...prev, layer]);
@@ -2135,6 +2844,8 @@ export default function App() {
       onSelectEvent={setSelectedEventId}
       onInspectEvent={setInspectedEventId}
       onAddPersonToMap={handleAddPerson}
+      dossierKeys={dossierKeys}
+      onOpenDossier={handleOpenDossier}
     />
   );
 
@@ -2148,6 +2859,8 @@ export default function App() {
       historyPacks={historyPacks}
       onChangeHistoryPacks={setHistoryPacks}
       historySourceCounts={historySourceCounts}
+      showHistorical={showHistoricalTimeline}
+      onChangeShowHistorical={setShowHistoricalTimeline}
       selectedEventId={selectedEventId}
       role={role}
       expanded={expanded}
@@ -2167,6 +2880,8 @@ export default function App() {
         setCreateEventDraft({personId, year: String(year)});
         setIsCreatingEvent(true);
       }}
+      dossierKeys={dossierKeys}
+      onOpenDossier={handleOpenDossier}
     />
   );
 
@@ -2384,6 +3099,14 @@ export default function App() {
 
       {/* Main content area */}
       <main className="flex-1 min-h-0 flex flex-col">
+        {!idbHydrated && expectSavedArchiveRef.current ? (
+          <div className="flex-1 flex items-center justify-center p-8 text-center">
+            <div className="bg-white border border-[#E4E1D9] rounded-lg px-6 py-4 shadow-xs text-xs text-[#5C616B]">
+              Restoring your family archive…
+            </div>
+          </div>
+        ) : (
+          <>
         {activeTab === 'atlas' && (
           <div
             ref={splitContainerRef}
@@ -2500,11 +3223,23 @@ export default function App() {
             historyPacks={historyPacks}
             onChangeHistoryPacks={setHistoryPacks}
             historySourceCounts={historySourceCounts}
+            showHistorical={showHistoricalTimeline}
+            onChangeShowHistorical={setShowHistoricalTimeline}
+            treePrefs={treePrefs}
             role={role}
             grampsSession={grampsSession}
             grampsMedia={dataset.grampsMedia || []}
             onUpdateStories={handleUpdateStories}
             onInspectEvent={setInspectedEventId}
+            onInspectPerson={setInspectedPersonId}
+            defaultTreePersonIds={treePersonIds}
+            onEditTreeInTab={handleEditStoryTreeInTab}
+            dossierKeys={dossierKeys}
+            dossiers={dossiers}
+            notesCatalog={dataset.notesCatalog || []}
+            onSaveDossier={handleSaveDossier}
+            onOpenDossier={handleOpenDossier}
+            jumpToStop={storyJumpRequest}
             onOpenInAtlas={(pids, evId) => {
               if (pids.length > 0) {
                 setActivePersonIds(pids);
@@ -2520,9 +3255,17 @@ export default function App() {
           <FamilyTreeView
             people={dataset.people}
             activePersonIds={activePersonIds}
+            treePersonIds={treePersonIds}
+            onChangeTreePeople={setTreePersonIds}
             onTogglePerson={handleToggleTrackPerson}
             onAddPeople={handleAddPeople}
             onInspectPerson={setInspectedPersonId}
+            stories={stories}
+            onSaveTreeToStory={handleSaveTreeToStory}
+            treePrefs={treePrefs}
+            onChangeTreePrefs={setTreePrefs}
+            dossierKeys={dossierKeys}
+            onOpenDossier={handleOpenDossier}
             onShowInAtlas={(pids) => {
               if (pids.length > 0) {
                 setActivePersonIds(pids);
@@ -2574,7 +3317,11 @@ export default function App() {
               setCreateEventDraft({personId: anchorPerson?.id});
               setIsCreatingEvent(true);
             }}
+            dossierKeys={dossierKeys}
+            onOpenDossier={handleOpenDossier}
           />
+        )}
+          </>
         )}
       </main>
 
@@ -2602,6 +3349,16 @@ export default function App() {
           onAddPersonToMap={handleAddPerson}
           onInspectMedia={setInspectedMediaId}
           onMissingNotesLoaded={handleMergeLoadedNotes}
+          hasDossier={Boolean(inspectedEvent && dossierKeys.has(`event:${inspectedEvent.id}`))}
+          onOpenDossier={
+            inspectedEvent
+              ? () => {
+                  const id = inspectedEvent.id;
+                  setInspectedEventId(null);
+                  handleOpenDossier({kind: 'event', id});
+                }
+              : undefined
+          }
         />
       )}
 
@@ -2620,6 +3377,12 @@ export default function App() {
           grampsSession={grampsSession}
           onInspectMedia={setInspectedMediaId}
           onMissingNotesLoaded={handleMergeLoadedNotes}
+          hasDossier={dossierKeys.has(`person:${inspectedPerson.id}`)}
+          onOpenDossier={() => {
+            const id = inspectedPerson.id;
+            setInspectedPersonId(null);
+            handleOpenDossier({kind: 'person', id});
+          }}
           onClose={() => setInspectedPersonId(null)}
           onSave={handleSavePerson}
         />
@@ -2639,6 +3402,12 @@ export default function App() {
           onInspectEvent={(eid) => {
             setInspectedMediaId(null);
             setInspectedEventId(eid);
+          }}
+          hasDossier={dossierKeys.has(`media:${inspectedMedia.id}`)}
+          onOpenDossier={() => {
+            const id = inspectedMedia.id;
+            setInspectedMediaId(null);
+            handleOpenDossier({kind: 'media', id});
           }}
           onClose={() => setInspectedMediaId(null)}
         />
@@ -2672,11 +3441,82 @@ export default function App() {
             place={targetPlace}
             historicMaps={historicMaps}
             isGrampsConnected={Boolean(grampsSession)}
+            hasDossier={dossierKeys.has(`place:${targetPlace.id}`)}
+            onOpenDossier={() => {
+              const id = targetPlace.id;
+              setEditingPlaceId(null);
+              handleOpenDossier({kind: 'place', id});
+            }}
             onSave={handleSavePlace}
             onClose={() => setEditingPlaceId(null)}
           />
         );
       })()}
+
+      {/* Universal slide-over Entity Dossier drawer (breadcrumb back-stack) */}
+      <DossierDrawer
+        stack={dossierStack}
+        people={dataset.people}
+        places={dataset.places}
+        events={dataset.events}
+        stories={stories}
+        historicMaps={historicMaps}
+        dossiers={dossiers}
+        dossierKeys={dossierKeys}
+        role={role}
+        grampsSession={grampsSession}
+        grampsMedia={dataset.grampsMedia || []}
+        onNavigate={handleNavigateDossier}
+        onBack={() =>
+          setDossierStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : []))
+        }
+        onJumpToBreadcrumb={(idx) =>
+          setDossierStack((prev) => prev.slice(0, idx + 1))
+        }
+        onClose={() => setDossierStack([])}
+        onSaveDossier={handleSaveDossier}
+        onDeleteDossier={handleDeleteDossier}
+        onOpenInAtlas={(target) => {
+          setDossierStack([]);
+          if (target.kind === 'person') {
+            handleAddPerson(target.id);
+            setAnchorPersonId(target.id);
+            setActiveTab('atlas');
+          } else if (target.kind === 'event') {
+            handleFocusEventInAtlas(target.id);
+          } else if (target.kind === 'place') {
+            const firstEv = dataset.events.find((e) => e.placeId === target.id);
+            if (firstEv) {
+              handleFocusEventInAtlas(firstEv.id);
+            } else {
+              setActiveTab('atlas');
+            }
+          } else if (target.kind === 'story') {
+            setStoryJumpRequest({storyId: target.id, stopIndex: 0, nonce: Date.now()});
+            setActiveTab('stories');
+          } else if (target.kind === 'map') {
+            handleViewHistoricMapInAtlas(target.id);
+          }
+        }}
+        onOpenRecord={(target) => {
+          setDossierStack([]);
+          if (target.kind === 'person') setInspectedPersonId(target.id);
+          else if (target.kind === 'event') setInspectedEventId(target.id);
+          else if (target.kind === 'place') setEditingPlaceId(target.id);
+          else if (target.kind === 'media') setInspectedMediaId(target.id);
+          else if (target.kind === 'story') {
+            setStoryJumpRequest({storyId: target.id, stopIndex: 0, nonce: Date.now()});
+            setActiveTab('stories');
+          } else if (target.kind === 'map') {
+            setActiveTab('mapprep');
+          }
+        }}
+        onOpenStoryStop={(storyId, stopIdx) => {
+          setDossierStack([]);
+          setStoryJumpRequest({storyId, stopIndex: stopIdx, nonce: Date.now()});
+          setActiveTab('stories');
+        }}
+      />
 
       {/* Subtle sync toast notification */}
       {toast && (
