@@ -11,12 +11,14 @@ import {
   Globe,
   Image as ImageIcon,
   Maximize2,
+  Pencil,
   Plus,
   Trash2,
   Upload,
 } from 'lucide-react';
 import type {HistoricMapBounds, HistoricMapLayer} from '../types/genealogy';
 import {computeTileCoverage, sliceMapToSlippyZip} from '../utils/geoTiles';
+import type {GcpTransformMode, GroundControlPoint} from '../utils/gcpGeoref';
 import {GcpGeoreferencer, type GcpOutput} from './GcpGeoreferencer';
 
 interface MapPrepStudioProps {
@@ -98,6 +100,27 @@ function validateTileTemplate(raw: string): {ok: true; url: string} | {ok: false
   return {ok: true, url: trimmed};
 }
 
+async function encodeCompactImageUrl(
+  url: string,
+  maxSide = 1024,
+  quality = 0.72
+): Promise<string> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('load failed'));
+    el.src = url;
+  });
+  const scale = Math.min(1, maxSide / Math.max(1, img.naturalWidth, img.naturalHeight));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('canvas unavailable');
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', quality);
+}
+
 export function MapPrepStudio({
   historicMaps,
   onPublishHistoricMap,
@@ -142,11 +165,21 @@ export function MapPrepStudio({
   });
 
   const [imageGeorefMethod, setImageGeorefMethod] = useState<ImageGeorefMethod>('gcp');
+  const [editingLayerId, setEditingLayerId] = useState<string | null>(null);
+  const [editingInitialPoints, setEditingInitialPoints] = useState<GroundControlPoint[] | undefined>(
+    undefined
+  );
+  const [editingInitialTransformMode, setEditingInitialTransformMode] = useState<
+    GcpTransformMode | undefined
+  >(undefined);
+  const [editSessionKey, setEditSessionKey] = useState<string>('');
   const [gcpOutput, setGcpOutput] = useState<GcpOutput>({
     fit: null,
     rectifiedDataUrl: null,
     pointCount: 0,
     completeCount: 0,
+    points: [],
+    transformMode: 'affine',
   });
   const handleGcpOutputChange = useCallback((out: GcpOutput) => {
     setGcpOutput(out);
@@ -200,6 +233,7 @@ export function MapPrepStudio({
   const [copiedCaddy, setCopiedCaddy] = useState(false);
 
   // Single-image preview refs
+  const studioScrollRef = useRef<HTMLDivElement | null>(null);
   const previewMapRef = useRef<HTMLDivElement | null>(null);
   const leafletRef = useRef<L.Map | null>(null);
   const overlayRef = useRef<L.ImageOverlay | null>(null);
@@ -239,6 +273,10 @@ export function MapPrepStudio({
   const loadExistingMap = (id: string) => {
     const found = imageScans.find((m) => m.id === id);
     if (!found) return;
+    setEditingLayerId(null);
+    setEditingInitialPoints(undefined);
+    setEditingInitialTransformMode(undefined);
+    setEditSessionKey(`builtin-${id}-${Date.now()}`);
     setSelectedSourceId(id);
     replaceCustomBlobUrl(null);
     setTitle(found.title);
@@ -259,7 +297,66 @@ export function MapPrepStudio({
     setMessage(null);
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleEditCustomLayer = (layer: HistoricMapLayer) => {
+    const srcUrl = layer.sourceImageUrl || layer.imageUrl;
+    if (!srcUrl) {
+      setMessage({
+        kind: 'err',
+        text: `No image scan is saved for "${layer.title}". Upload the original image to re-align it.`,
+      });
+      return;
+    }
+    setMode('image');
+    setEditingLayerId(layer.id);
+    setSelectedSourceId('');
+    replaceCustomBlobUrl(srcUrl);
+    setTitle(layer.title);
+    setCity(layer.city);
+    setYear(layer.year);
+    setAttribution(layer.attribution);
+    setBounds({...layer.bounds});
+    setMinZoom(Math.max(8, layer.minZoom));
+    setMaxZoom(Math.min(16, layer.maxZoom));
+
+    if (layer.corners && (!layer.gcpPoints || layer.gcpPoints.length === 0)) {
+      setImageGeorefMethod('corners');
+      setCorners({...layer.corners});
+      setEditingInitialPoints(undefined);
+      setEditingInitialTransformMode(undefined);
+      setMessage({
+        kind: 'ok',
+        text: `Editing 4 corners for "${layer.title}". Adjust markers and click "Save updated map".`,
+      });
+    } else {
+      setImageGeorefMethod('gcp');
+      const hasSavedPts = Boolean(layer.gcpPoints && layer.gcpPoints.length > 0);
+      setEditingInitialPoints(
+        hasSavedPts ? layer.gcpPoints!.map((p) => ({...p})) : undefined
+      );
+      setEditingInitialTransformMode(layer.gcpTransformMode || 'affine');
+      setEditSessionKey(`edit-${layer.id}-${Date.now()}`);
+      setMessage({
+        kind: 'ok',
+        text: hasSavedPts
+          ? `Loaded ${layer.gcpPoints!.length} saved control points for "${layer.title}". Drag pins or add/remove points, then click "Save updated map".`
+          : `Opened "${layer.title}" for re-alignment. This older map was created before control points were saved — place fresh points below (or click "Replace source scan" to load the original unwarped file) and click "Save updated map" so future edits keep your points.`,
+      });
+    }
+    studioScrollRef.current?.scrollTo({top: 0, behavior: 'smooth'});
+  };
+
+  const handleCancelEditLayer = () => {
+    setEditingLayerId(null);
+    setEditingInitialPoints(undefined);
+    setEditingInitialTransformMode(undefined);
+    setEditSessionKey(`cancel-${Date.now()}`);
+    setMessage(null);
+  };
+
+  const handleFileUpload = (
+    e: React.ChangeEvent<HTMLInputElement>,
+    keepEditing = false
+  ) => {
     const file = e.target.files?.[0];
     // Reset input value so re-uploading the same file triggers onChange
     e.target.value = '';
@@ -273,16 +370,25 @@ export function MapPrepStudio({
       const maxWorkingSide = 2048;
 
       const finalize = (finalUrl: string, resizedNote: string) => {
+        if (!keepEditing) {
+          setEditingLayerId(null);
+        }
+        setEditingInitialPoints(undefined);
+        setEditingInitialTransformMode(undefined);
+        setEditSessionKey(`upload-${Date.now()}`);
         replaceCustomBlobUrl(finalUrl);
         setSelectedSourceId('');
-        const baseName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
-        setTitle(baseName || 'Uploaded Historic Map');
-        const yearMatch = baseName.match(/\b(1[5-9]\d{2}|20[0-2]\d)\b/);
-        if (yearMatch) setYear(parseInt(yearMatch[1], 10));
+        if (!keepEditing) {
+          const baseName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+          setTitle(baseName || 'Uploaded Historic Map');
+          const yearMatch = baseName.match(/\b(1[5-9]\d{2}|20[0-2]\d)\b/);
+          if (yearMatch) setYear(parseInt(yearMatch[1], 10));
+        }
         setMessage({
           kind: 'ok',
-          text:
-            imageGeorefMethod === 'gcp'
+          text: keepEditing
+            ? `Loaded "${file.name}"${resizedNote} for "${title}". Place fresh control points (3+) and click "Save updated map" — Story links will stay intact.`
+            : imageGeorefMethod === 'gcp'
               ? `Loaded "${file.name}"${resizedNote}. Click matching landmarks on the image and modern map (3+ points).`
               : `Loaded "${file.name}"${resizedNote}. Mark the four corners and bounds.`,
         });
@@ -661,25 +767,21 @@ export function MapPrepStudio({
       return;
     }
 
-    // In 4-corner mode, convert temporary blob URL into a compact data URL so it survives reload
-    if (!usingGcp && effectiveImageUrl.startsWith('blob:')) {
-      try {
-        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-          const el = new Image();
-          el.onload = () => resolve(el);
-          el.onerror = () => reject(new Error('load failed'));
-          el.src = effectiveImageUrl;
-        });
-        const maxSide = 1200;
-        const scale = Math.min(1, maxSide / Math.max(1, img.naturalWidth, img.naturalHeight));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          effectiveImageUrl = canvas.toDataURL('image/jpeg', 0.85);
+    // Encode temporary blob URLs into compact data URLs so published maps & their editable source survive reload
+    let savedSourceImageUrl: string | undefined;
+    if (usingGcp) {
+      if (activeImageUrl.startsWith('blob:')) {
+        try {
+          savedSourceImageUrl = await encodeCompactImageUrl(activeImageUrl, 1024, 0.72);
+        } catch {
+          savedSourceImageUrl = undefined;
         }
+      } else if (activeImageUrl && activeImageUrl.length < 1_800_000) {
+        savedSourceImageUrl = activeImageUrl;
+      }
+    } else if (effectiveImageUrl.startsWith('blob:')) {
+      try {
+        effectiveImageUrl = await encodeCompactImageUrl(effectiveImageUrl, 1200, 0.85);
       } catch {
         setMessage({
           kind: 'err',
@@ -689,8 +791,9 @@ export function MapPrepStudio({
       }
     }
 
-    const newLayer: HistoricMapLayer = {
-      id: `map-custom-${year}-${Date.now()}`,
+    const isUpdating = Boolean(editingLayerId);
+    const savedLayer: HistoricMapLayer = {
+      id: editingLayerId || `map-custom-${year}-${Date.now()}`,
       year,
       title: title.trim() || `${city} (${year})`,
       city: city.trim() || 'City',
@@ -701,11 +804,17 @@ export function MapPrepStudio({
       maxZoom: Math.max(minZoom, maxZoom),
       isCustom: true,
       corners: usingGcp ? undefined : corners,
+      sourceImageUrl: usingGcp ? savedSourceImageUrl : undefined,
+      gcpPoints: usingGcp ? gcpOutput.points.map((p) => ({...p})) : undefined,
+      gcpTransformMode: usingGcp ? gcpOutput.transformMode : undefined,
     };
-    onPublishHistoricMap(newLayer);
+    onPublishHistoricMap(savedLayer);
+    setEditingLayerId(null);
+    setEditingInitialPoints(undefined);
+    setEditingInitialTransformMode(undefined);
     setMessage({
       kind: 'ok',
-      text: `Added "${newLayer.title}" (${newLayer.year}) to the Atlas overlay selector${
+      text: `${isUpdating ? 'Updated' : 'Added'} "${savedLayer.title}" (${savedLayer.year}) in Atlas & Stories${
         usingGcp && gcpOutput.fit
           ? ` using ${gcpOutput.completeCount} control points (${gcpOutput.fit.mode.toUpperCase()}).`
           : '.'
@@ -768,7 +877,7 @@ export function MapPrepStudio({
   const cornerPolygonPoints = `${corners.nw[0] * 100},${corners.nw[1] * 100} ${corners.ne[0] * 100},${corners.ne[1] * 100} ${corners.se[0] * 100},${corners.se[1] * 100} ${corners.sw[0] * 100},${corners.sw[1] * 100}`;
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#F7F6F2]">
+    <div ref={studioScrollRef} className="flex-1 overflow-y-auto bg-[#F7F6F2]">
       <div className="max-w-[1380px] mx-auto px-5 lg:px-6 py-6 space-y-6">
         {/* Intro Header */}
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-[#E4E1D9] pb-5">
@@ -801,8 +910,12 @@ export function MapPrepStudio({
                   onClick={handlePublishToCatalog}
                   className="h-9 px-3.5 rounded-md border border-[#1E3A5F] bg-white text-[#1E3A5F] hover:bg-[#EEF2F6] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add to Atlas</span>
+                  {editingLayerId ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  <span>{editingLayerId ? 'Save updated map' : 'Add to Atlas'}</span>
                 </button>
                 <button
                   type="button"
@@ -1273,6 +1386,33 @@ export function MapPrepStudio({
               </div>
             </div>
 
+            {editingLayerId && (
+              <div className="px-4 py-2.5 rounded-md border border-[#D4B982] bg-[#FAF4E8] text-xs text-[#7A5416] flex items-center justify-between gap-3 flex-wrap">
+                <span>
+                  Editing control points for <strong className="text-[#1B1E23]">{title}</strong>. Existing Story links to this map will be preserved when you save.
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <label className="h-7 px-2.5 rounded border border-[#1E3A5F] bg-white hover:bg-[#EEF2F6] text-[#1E3A5F] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer">
+                    <Upload className="w-3 h-3" />
+                    <span>Replace source scan</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={(e) => handleFileUpload(e, true)}
+                      className="sr-only"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleCancelEditLayer}
+                    className="h-7 px-2.5 rounded border border-[#D4B982] bg-white hover:bg-[#FAF9F5] text-[#7A5416] text-[11px] font-medium cursor-pointer"
+                  >
+                    Cancel edit
+                  </button>
+                </div>
+              </div>
+            )}
+
             {imageGeorefMethod === 'gcp' ? (
               <GcpGeoreferencer
                 imageUrl={activeImageUrl}
@@ -1289,6 +1429,9 @@ export function MapPrepStudio({
                   setBounds({...nextBounds});
                 }}
                 onOutputChange={handleGcpOutputChange}
+                initialPoints={editingInitialPoints}
+                initialTransformMode={editingInitialTransformMode}
+                editSessionKey={editSessionKey}
               />
             ) : (
             /* Main 2-column workspace: Corner Marker Canvas + Live Leaflet Preview */
@@ -1632,7 +1775,21 @@ export function MapPrepStudio({
                       {m.tileUrlTemplate || 'Uploaded single-image overlay'} · z{m.minZoom}–{m.maxZoom}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    {!m.tileUrlTemplate && (m.sourceImageUrl || m.imageUrl) && (
+                      <button
+                        type="button"
+                        onClick={() => handleEditCustomLayer(m)}
+                        className="h-8 px-2.5 rounded border border-[#D4B982] bg-[#FAF4E8] hover:bg-[#F3E7CE] text-[#7A5416] font-medium inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>
+                          {m.corners && (!m.gcpPoints || m.gcpPoints.length === 0)
+                            ? 'Edit corners'
+                            : 'Edit points'}
+                        </span>
+                      </button>
+                    )}
                     {onViewInAtlas && (
                       <button
                         type="button"
@@ -1646,7 +1803,10 @@ export function MapPrepStudio({
                     {onDeleteHistoricMap && (
                       <button
                         type="button"
-                        onClick={() => onDeleteHistoricMap(m.id)}
+                        onClick={() => {
+                          if (editingLayerId === m.id) handleCancelEditLayer();
+                          onDeleteHistoricMap(m.id);
+                        }}
                         className="h-8 px-2.5 rounded border border-[#E4E1D9] hover:border-[#F2D1D1] hover:bg-[#FDF2F2] text-[#5C616B] hover:text-[#8C3B3B] inline-flex items-center gap-1 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />

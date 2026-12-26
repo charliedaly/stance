@@ -4,6 +4,7 @@ import {
   BookOpen,
   Calendar,
   Eye,
+  FileText,
   Heading2,
   Image as ImageIcon,
   Italic,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import {
   DossierEntityKind,
+  GrampsNote,
   HistoricMapLayer,
   LifeEvent,
   MediaAttachment,
@@ -28,6 +30,7 @@ import {
 import {
   dossierKey,
   formatEntityMention,
+  isUserArchiveNote,
 } from '../utils/dossierMentions';
 import {formatLifeYears} from '../utils/eventIcons';
 import {MentionText} from './MentionText';
@@ -50,6 +53,7 @@ interface MentionTextareaProps {
   mediaList?: MediaAttachment[];
   stories?: Story[];
   historicMaps?: HistoricMapLayer[];
+  notesCatalog?: GrampsNote[];
   dossierKeys: Set<string>;
   rows?: number;
   placeholder?: string;
@@ -65,6 +69,7 @@ export function MentionTextarea({
   mediaList = [],
   stories = [],
   historicMaps = [],
+  notesCatalog = [],
   dossierKeys,
   rows = 5,
   placeholder,
@@ -181,11 +186,25 @@ export function MentionTextarea({
         hasDossier: dossierKeys.has(dossierKey('map', hm.id)),
       });
     }
+    for (const n of notesCatalog) {
+      if (!isUserArchiveNote(n)) continue;
+      const firstLine = (n.text || '').replace(/\s+/g, ' ').trim();
+      const shortSnippet =
+        firstLine.length > 56 ? `${firstLine.slice(0, 56)}…` : firstLine || n.grampsId || 'Note';
+      items.push({
+        kind: 'note',
+        id: n.id,
+        grampsId: n.grampsId,
+        label: n.grampsId ? `${n.grampsId} — ${shortSnippet}` : shortSnippet,
+        meta: [n.type || 'Note', n.grampsId, firstLine].filter(Boolean).join(' · ').slice(0, 120),
+        hasDossier: dossierKeys.has(dossierKey('note', n.id)),
+      });
+    }
     return items.sort((a, b) => {
       if (a.hasDossier !== b.hasDossier) return a.hasDossier ? -1 : 1;
       return a.label.localeCompare(b.label, undefined, {sensitivity: 'base'});
     });
-  }, [people, places, events, mediaList, stories, historicMaps, dossierKeys]);
+  }, [people, places, events, mediaList, stories, historicMaps, notesCatalog, dossierKeys]);
 
   const filteredCandidates = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -311,6 +330,7 @@ export function MentionTextarea({
     if (kind === 'event') return <Calendar className="w-3.5 h-3.5 text-[#2B6247] shrink-0" />;
     if (kind === 'media') return <ImageIcon className="w-3.5 h-3.5 text-[#6B5B95] shrink-0" />;
     if (kind === 'story') return <BookOpen className="w-3.5 h-3.5 text-[#B08D57] shrink-0" />;
+    if (kind === 'note') return <FileText className="w-3.5 h-3.5 text-[#5C616B] shrink-0" />;
     return <MapIcon className="w-3.5 h-3.5 text-[#1E3A5F] shrink-0" />;
   };
 
@@ -410,6 +430,7 @@ export function MentionTextarea({
               mediaList={mediaList}
               stories={stories}
               historicMaps={historicMaps}
+              notesCatalog={notesCatalog}
               dossierKeys={dossierKeys}
               className="text-[14px] text-[#2A2D34] leading-[1.65]"
             />

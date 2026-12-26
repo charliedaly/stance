@@ -6,10 +6,13 @@ import {
   Check,
   Compass,
   FileEdit,
+  FileText,
   Image as ImageIcon,
   ImagePlus,
+  Loader2,
   Map as MapIcon,
   MapPin,
+  Sparkles,
   Trash2,
   User,
   X,
@@ -17,6 +20,7 @@ import {
 import {
   DossierTarget,
   EntityDossier,
+  GrampsNote,
   GrampsSession,
   HistoricMapLayer,
   LifeEvent,
@@ -31,6 +35,7 @@ import {
   dossierKey,
   hasDossierContent,
 } from '../utils/dossierMentions';
+import {requestDraftForDossierTarget} from '../utils/dossierDraftClient';
 import {formatLifeYears} from '../utils/eventIcons';
 import {MentionText} from './MentionText';
 import {MentionTextarea} from './MentionTextarea';
@@ -48,6 +53,7 @@ interface DossierDrawerProps {
   role: UserRole;
   grampsSession?: GrampsSession | null;
   grampsMedia?: MediaAttachment[];
+  notesCatalog?: GrampsNote[];
   onNavigate: (target: DossierTarget) => void;
   onBack: () => void;
   onJumpToBreadcrumb: (index: number) => void;
@@ -71,6 +77,7 @@ export function DossierDrawer({
   role,
   grampsSession = null,
   grampsMedia = [],
+  notesCatalog = [],
   onNavigate,
   onBack,
   onJumpToBreadcrumb,
@@ -92,6 +99,8 @@ export function DossierDrawer({
   const [editingCropIdx, setEditingCropIdx] = useState<number | null>(null);
   const [lightboxMedia, setLightboxMedia] = useState<MediaAttachment | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [isDraftingAi, setIsDraftingAi] = useState(false);
+  const [draftAiError, setDraftAiError] = useState<string | null>(null);
 
   const personMap = useMemo(() => new Map(people.map((p) => [p.id, p])), [people]);
   const placeMap = useMemo(() => new Map(places.map((p) => [p.id, p])), [places]);
@@ -102,6 +111,10 @@ export function DossierDrawer({
     () => new Map(historicMaps.map((m) => [m.id, m])),
     [historicMaps]
   );
+  const noteMap = useMemo(
+    () => new Map(notesCatalog.map((n) => [n.id, n])),
+    [notesCatalog]
+  );
 
   useEffect(() => {
     setDraftSummary(existingDossier?.summary || '');
@@ -111,6 +124,7 @@ export function DossierDrawer({
     setLightboxMedia(null);
     setIsEditing(false);
     setConfirmDelete(false);
+    setDraftAiError(null);
   }, [key, existingDossier?.summary, existingDossier?.body, existingDossier?.media]);
 
   useEffect(() => {
@@ -131,6 +145,11 @@ export function DossierDrawer({
     if (t.kind === 'event') return eventMap.get(t.id)?.title || 'Event';
     if (t.kind === 'media') return mediaMap.get(t.id)?.title || 'Media item';
     if (t.kind === 'story') return storyMap.get(t.id)?.title || 'Story';
+    if (t.kind === 'note') {
+      const n = noteMap.get(t.id);
+      if (n?.grampsId) return `${n.type || 'Note'} (${n.grampsId})`;
+      return n?.type || 'Archive note';
+    }
     return mapLayerMap.get(t.id)?.title || 'Historic map';
   };
 
@@ -220,6 +239,19 @@ export function DossierDrawer({
           .filter((x): x is LifeEvent => Boolean(x)),
       };
     }
+    if (target.kind === 'note') {
+      const relPeople = people.filter((p) => p.noteHandles?.includes(target.id));
+      const relEvents = events
+        .filter((ev) => ev.noteHandles?.includes(target.id))
+        .sort((a, b) => (a.startDate || '').localeCompare(b.startDate || ''));
+      const relPlaceIds = Array.from(
+        new Set(relEvents.map((ev) => ev.placeId).filter((id): id is string => Boolean(id)))
+      );
+      const relPlaces = relPlaceIds
+        .map((id) => placeMap.get(id))
+        .filter((x): x is Place => Boolean(x));
+      return {people: relPeople, places: relPlaces, events: relEvents};
+    }
     // Historic map: show places falling inside its geographic bounds
     const hm = mapLayerMap.get(target.id);
     if (!hm) return {people: [], places: [], events: []};
@@ -243,6 +275,7 @@ export function DossierDrawer({
   const entityMedia = target.kind === 'media' ? mediaMap.get(target.id) : undefined;
   const entityStory = target.kind === 'story' ? storyMap.get(target.id) : undefined;
   const entityMapLayer = target.kind === 'map' ? mapLayerMap.get(target.id) : undefined;
+  const entityNote = target.kind === 'note' ? noteMap.get(target.id) : undefined;
 
   const heading = resolveLabel(target);
   const metaLine = entityPerson
@@ -260,9 +293,13 @@ export function DossierDrawer({
           ? [entityMedia.date, entityMedia.grampsId, entityMedia.mime].filter(Boolean).join(' · ')
           : entityStory
             ? `${entityStory.stops.length} ${entityStory.stops.length === 1 ? 'stop' : 'stops'}${entityStory.subtitle ? ` · ${entityStory.subtitle}` : ''}`
-            : entityMapLayer
-              ? [entityMapLayer.year, entityMapLayer.city].filter(Boolean).join(' · ')
-              : '';
+            : entityNote
+              ? [entityNote.type || 'Note', entityNote.grampsId, entityNote.private ? 'Private' : '']
+                  .filter(Boolean)
+                  .join(' · ')
+              : entityMapLayer
+                ? [entityMapLayer.year, entityMapLayer.city].filter(Boolean).join(' · ')
+                : '';
 
   const KindIcon =
     target.kind === 'person'
@@ -275,7 +312,9 @@ export function DossierDrawer({
             ? ImageIcon
             : target.kind === 'story'
               ? BookOpen
-              : MapIcon;
+              : target.kind === 'note'
+                ? FileText
+                : MapIcon;
   const kindLabel =
     target.kind === 'person'
       ? 'Person dossier'
@@ -287,7 +326,9 @@ export function DossierDrawer({
             ? 'Media dossier'
             : target.kind === 'story'
               ? 'Story dossier'
-              : 'Map dossier';
+              : target.kind === 'note'
+                ? 'Note dossier'
+                : 'Map dossier';
   const written =
     hasDossierContent(existingDossier) || Boolean(existingDossier?.media?.length);
   const isDirty =
@@ -326,6 +367,48 @@ export function DossierDrawer({
       needsReview: false,
       updatedAt: new Date().toISOString(),
     });
+  };
+
+  const handleDraftWithAi = async (mode: 'save' | 'edit') => {
+    if (isDraftingAi) return;
+    setDraftAiError(null);
+    setIsDraftingAi(true);
+    try {
+      const result = await requestDraftForDossierTarget({
+        target,
+        people,
+        places,
+        events,
+        stories,
+        historicMaps,
+        notesCatalog,
+        grampsMedia,
+        grampsSession,
+        includeImages: true,
+      });
+      if (mode === 'save') {
+        onSaveDossier({
+          key,
+          entityKind: target.kind,
+          entityId: target.id,
+          summary: result.summary || undefined,
+          body: result.body,
+          media: existingDossier?.media,
+          updatedAt: new Date().toISOString(),
+          grampsNoteHandle: existingDossier?.grampsNoteHandle,
+          needsReview: true,
+          reviewSource: 'ai-draft',
+        });
+      } else {
+        setDraftSummary(result.summary || '');
+        setDraftBody(result.body);
+        setIsEditing(true);
+      }
+    } catch (err) {
+      setDraftAiError(err instanceof Error ? err.message : 'Could not generate AI draft.');
+    } finally {
+      setIsDraftingAi(false);
+    }
   };
 
   return (
@@ -419,7 +502,7 @@ export function DossierDrawer({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
-            {target.kind !== 'media' && (
+            {target.kind !== 'media' && target.kind !== 'note' && (
               <button
                 type="button"
                 onClick={() => onOpenInAtlas(target)}
@@ -435,43 +518,70 @@ export function DossierDrawer({
                 </span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => onOpenRecord(target)}
-              className="h-7 px-2.5 rounded border border-[#D8D4C9] bg-white hover:bg-[#FAF9F5] text-[#1B1E23] text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <FileEdit className="w-3.5 h-3.5" />
-              <span>
-                {target.kind === 'media'
-                  ? 'Inspect media'
-                  : target.kind === 'story'
-                    ? 'Edit story'
-                    : target.kind === 'map'
-                      ? 'Open Map Prep'
-                      : 'Edit record'}
-              </span>
-            </button>
-            {role === 'editor' && (
+            {target.kind !== 'note' && (
               <button
                 type="button"
-                onClick={() => {
-                  if (isEditing && isDirty) {
-                    handleSave();
-                  } else {
-                    setIsEditing((v) => !v);
-                  }
-                }}
-                className={`h-7 px-2.5 rounded text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer ml-auto ${
-                  isEditing
-                    ? 'bg-[#1E3A5F] text-white hover:bg-[#162C49]'
-                    : 'bg-[#FAF4E8] border border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
-                }`}
+                onClick={() => onOpenRecord(target)}
+                className="h-7 px-2.5 rounded border border-[#D8D4C9] bg-white hover:bg-[#FAF9F5] text-[#1B1E23] text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <BookOpen className="w-3.5 h-3.5" />
-                <span>{isEditing ? (isDirty ? 'Save dossier' : 'Done') : written ? 'Edit dossier' : 'Write dossier'}</span>
+                <FileEdit className="w-3.5 h-3.5" />
+                <span>
+                  {target.kind === 'media'
+                    ? 'Inspect media'
+                    : target.kind === 'story'
+                      ? 'Edit story'
+                      : target.kind === 'map'
+                        ? 'Open Map Prep'
+                        : 'Edit record'}
+                </span>
               </button>
             )}
+            {role === 'editor' && (
+              <div className="flex items-center gap-1.5 ml-auto">
+                <button
+                  type="button"
+                  disabled={isDraftingAi}
+                  onClick={() => handleDraftWithAi(written || isEditing ? 'edit' : 'save')}
+                  className="h-7 px-2.5 rounded border border-[#C6D2E0] bg-[#EEF2F6] hover:bg-[#DCE4EE] disabled:opacity-60 text-[#1E3A5F] text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  title={
+                    written
+                      ? 'Generate a fresh AI draft in the editor to review before saving'
+                      : 'Draft a factual dossier from this record, its notes, and images'
+                  }
+                >
+                  {isDraftingAi ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isDraftingAi ? 'Drafting…' : 'Draft with AI'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isEditing && isDirty) {
+                      handleSave();
+                    } else {
+                      setIsEditing((v) => !v);
+                    }
+                  }}
+                  className={`h-7 px-2.5 rounded text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                    isEditing
+                      ? 'bg-[#1E3A5F] text-white hover:bg-[#162C49]'
+                      : 'bg-[#FAF4E8] border border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                  }`}
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span>{isEditing ? (isDirty ? 'Save dossier' : 'Done') : written ? 'Edit dossier' : 'Write dossier'}</span>
+                </button>
+              </div>
+            )}
           </div>
+          {draftAiError && (
+            <div className="px-3 py-2 rounded-md border border-[#E8B8B8] bg-[#FDF2F2] text-[11px] text-[#8C3B3B]">
+              {draftAiError}
+            </div>
+          )}
         </div>
 
         {/* Scrollable body */}
@@ -485,6 +595,22 @@ export function DossierDrawer({
                 className="w-full max-h-56 object-contain rounded-lg border border-[#E4E1D9] bg-white"
               />
             </figure>
+          )}
+          {entityNote && !isEditing && (
+            <section className="rounded-lg border border-[#E4E1D9] bg-white p-3.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[#5C616B]">
+                <span className="font-medium text-[#1E3A5F] inline-flex items-center gap-1.5">
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Original archive note</span>
+                </span>
+                {entityNote.grampsId && (
+                  <span className="font-mono-nums text-[#8A8F99]">{entityNote.grampsId}</span>
+                )}
+              </div>
+              <p className="text-[13px] text-[#2A2D34] leading-relaxed whitespace-pre-wrap">
+                {entityNote.text || 'This note has no text.'}
+              </p>
+            </section>
           )}
           {isEditing ? (
             <div className="space-y-3">
@@ -514,9 +640,10 @@ export function DossierDrawer({
                   mediaList={grampsMedia}
                   stories={stories}
                   historicMaps={historicMaps}
+                  notesCatalog={notesCatalog}
                   dossierKeys={dossierKeys}
                   rows={8}
-                  placeholder="Write biographical notes, local history, or context. Type [[ to link any person, place, event, media, story, or map…"
+                  placeholder="Write biographical notes, local history, or context. Type [[ to link any person, place, event, media, story, map, or note…"
                   className="w-full px-3 py-2.5 border border-[#D8D4C9] rounded-md bg-white text-[13px] leading-relaxed text-[#1B1E23] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]"
                 />
               </div>
@@ -797,6 +924,7 @@ export function DossierDrawer({
                   mediaList={grampsMedia}
                   stories={stories}
                   historicMaps={historicMaps}
+                  notesCatalog={notesCatalog}
                   dossierKeys={dossierKeys}
                   onOpenDossier={onNavigate}
                   className="text-[15px] text-[#2A2D34] leading-[1.7] whitespace-pre-wrap"
@@ -832,13 +960,28 @@ export function DossierDrawer({
                 No archival dossier has been written for <strong className="text-[#1B1E23]">{heading}</strong> yet.
               </p>
               {role === 'editor' && (
-                <button
-                  type="button"
-                  onClick={() => setIsEditing(true)}
-                  className="h-8 px-3.5 rounded-md bg-[#FAF4E8] border border-[#D4B982] hover:bg-[#F3E7CE] text-[#7A5416] text-xs font-medium cursor-pointer"
-                >
-                  Write dossier
-                </button>
+                <div className="flex items-center justify-center gap-2 flex-wrap pt-1">
+                  <button
+                    type="button"
+                    disabled={isDraftingAi}
+                    onClick={() => handleDraftWithAi('save')}
+                    className="h-8 px-3.5 rounded-md bg-[#1E3A5F] hover:bg-[#162C49] disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {isDraftingAi ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isDraftingAi ? 'Drafting…' : 'Draft with AI'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsEditing(true)}
+                    className="h-8 px-3.5 rounded-md bg-[#FAF4E8] border border-[#D4B982] hover:bg-[#F3E7CE] text-[#7A5416] text-xs font-medium cursor-pointer"
+                  >
+                    Write dossier
+                  </button>
+                </div>
               )}
             </div>
           )}

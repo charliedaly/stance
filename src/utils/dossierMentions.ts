@@ -27,7 +27,18 @@ export interface DossierBacklinks {
   dossiers: EntityDossier[];
 }
 
-const MENTION_REGEX = /\[\[(person|place|event|media|story|map):([^|\]]+)(?:\|([^\]]*))?\]\]/g;
+const MENTION_REGEX = /\[\[(person|place|event|media|story|map|note):([^|\]]+)(?:\|([^\]]*))?\]\]/g;
+
+const INTERNAL_NOTE_TYPES = new Set([
+  'ChronoAtlas Story',
+  'ChronoAtlas History',
+  'ChronoAtlas Workspace',
+  'ChronoAtlas Dossier',
+]);
+
+export function isUserArchiveNote(note: {type?: string}): boolean {
+  return !INTERNAL_NOTE_TYPES.has((note.type || '').trim());
+}
 
 export function dossierKey(kind: DossierEntityKind, id: string): string {
   return `${kind}:${id}`;

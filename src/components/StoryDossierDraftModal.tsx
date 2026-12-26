@@ -6,6 +6,7 @@ import {
   Check,
   CheckCircle2,
   ClipboardCheck,
+  FileText,
   Loader2,
   MapPin,
   Square,
@@ -136,6 +137,7 @@ export function StoryDossierDraftModal({
     const mediaMap = new Map(grampsMedia.map((m) => [m.id, m]));
     const storyMap = new Map(stories.map((s) => [s.id, s]));
     const mapLayerMap = new Map(historicMaps.map((m) => [m.id, m]));
+    const noteMap = new Map(notesCatalog.map((n) => [n.id, n]));
 
     return Object.values(dossiers)
       .filter((d) => Boolean(d.needsReview))
@@ -161,12 +163,16 @@ export function StoryDossierDraftModal({
           sub = m?.date || '';
         } else if (d.entityKind === 'story') {
           label = storyMap.get(d.entityId)?.title || 'Story';
+        } else if (d.entityKind === 'note') {
+          const n = noteMap.get(d.entityId);
+          label = n?.grampsId ? `${n.type || 'Note'} (${n.grampsId})` : n?.type || 'Note';
+          sub = (n?.text || '').replace(/\s+/g, ' ').trim().slice(0, 48);
         } else {
           label = mapLayerMap.get(d.entityId)?.title || 'Map';
         }
         return {dossier: d, label, sub};
       });
-  }, [dossiers, people, places, events, grampsMedia, stories, historicMaps]);
+  }, [dossiers, people, places, events, grampsMedia, stories, historicMaps, notesCatalog]);
 
   if (!open) return null;
 
@@ -249,6 +255,7 @@ export function StoryDossierDraftModal({
   const renderKindIcon = (kind: string) => {
     if (kind === 'person') return <User className="w-3.5 h-3.5 text-[#1E3A5F] shrink-0" />;
     if (kind === 'place') return <MapPin className="w-3.5 h-3.5 text-[#8A601E] shrink-0" />;
+    if (kind === 'note') return <FileText className="w-3.5 h-3.5 text-[#5C616B] shrink-0" />;
     return <Calendar className="w-3.5 h-3.5 text-[#7A5416] shrink-0" />;
   };
 

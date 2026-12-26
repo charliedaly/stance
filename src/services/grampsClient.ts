@@ -1983,14 +1983,23 @@ export function filterMapsForGrampsSync(
       skippedCount++;
       continue;
     }
-    // Strip oversized inline preview image if a real tileUrlTemplate is present so the note stays light
+    // Strip oversized inline preview image if a real tileUrlTemplate is present so the note stays light;
+    // also omit inline sourceImageUrl data URLs so the Gramps workspace note stays compact while keeping gcpPoints
+    const needsStripSource =
+      typeof m.sourceImageUrl === 'string' && m.sourceImageUrl.startsWith('data:');
     if (
       typeof m.imageUrl === 'string' &&
       m.imageUrl.startsWith('data:') &&
       m.imageUrl.length > MAX_GRAMPS_MAP_DATA_URL_LEN &&
       m.tileUrlTemplate
     ) {
-      syncableMaps.push({...m, imageUrl: ''});
+      syncableMaps.push({
+        ...m,
+        imageUrl: '',
+        ...(needsStripSource ? {sourceImageUrl: undefined} : {}),
+      });
+    } else if (needsStripSource) {
+      syncableMaps.push({...m, sourceImageUrl: undefined});
     } else {
       syncableMaps.push(m);
     }

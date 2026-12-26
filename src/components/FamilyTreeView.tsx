@@ -1897,10 +1897,21 @@ export function FamilyTreeView({
                       onClick={(e) => {
                         e.stopPropagation();
                         setSelectedPersonId(p.id);
+                        if (
+                          embeddedInStory &&
+                          onOpenDossier &&
+                          dossierKeys?.has(`person:${p.id}`)
+                        ) {
+                          onOpenDossier({kind: 'person', id: p.id});
+                        }
                       }}
                       onDoubleClick={(e) => {
                         e.stopPropagation();
-                        onInspectPerson(p.id);
+                        if (onOpenDossier && dossierKeys?.has(`person:${p.id}`)) {
+                          onOpenDossier({kind: 'person', id: p.id});
+                        } else {
+                          onInspectPerson(p.id);
+                        }
                       }}
                     >
                       {(isSelected || isStartOrEnd || (searchMatches.has(p.id) && searchQuery.trim())) && (

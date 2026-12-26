@@ -3,6 +3,7 @@ import {
   BookOpen,
   Calendar,
   ExternalLink,
+  FileText,
   Image as ImageIcon,
   Map as MapIcon,
   MapPin,
@@ -10,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   DossierTarget,
+  GrampsNote,
   HistoricMapLayer,
   LifeEvent,
   MediaAttachment,
@@ -27,6 +29,7 @@ interface MentionTextProps {
   mediaList?: MediaAttachment[];
   stories?: Story[];
   historicMaps?: HistoricMapLayer[];
+  notesCatalog?: GrampsNote[];
   dossierKeys: Set<string>;
   onOpenDossier?: (target: DossierTarget) => void;
   className?: string;
@@ -51,6 +54,7 @@ export function MentionText({
   mediaList = [],
   stories = [],
   historicMaps = [],
+  notesCatalog = [],
   dossierKeys,
   onOpenDossier,
   className,
@@ -65,6 +69,10 @@ export function MentionText({
     () => new Map(historicMaps.map((m) => [m.id, m])),
     [historicMaps]
   );
+  const noteMap = useMemo(
+    () => new Map(notesCatalog.map((n) => [n.id, n])),
+    [notesCatalog]
+  );
 
   const renderMentionChip = (
     kind: DossierTarget['kind'],
@@ -74,6 +82,7 @@ export function MentionText({
   ) => {
     const k = dossierKey(kind, id);
     const hasDossier = dossierKeys.has(k);
+    const noteObj = kind === 'note' ? noteMap.get(id) : undefined;
     const resolvedLabel =
       kind === 'person'
         ? personMap.get(id)?.fullName || label
@@ -85,14 +94,17 @@ export function MentionText({
               ? mediaMap.get(id)?.title || label
               : kind === 'story'
                 ? storyMap.get(id)?.title || label
-                : mapLayerMap.get(id)?.title || label;
+                : kind === 'note'
+                  ? label || noteObj?.grampsId || noteObj?.type || 'Note'
+                  : mapLayerMap.get(id)?.title || label;
     const missing =
       (kind === 'person' && !personMap.has(id)) ||
       (kind === 'place' && !placeMap.has(id)) ||
       (kind === 'event' && !eventMap.has(id)) ||
       (kind === 'media' && !mediaMap.has(id)) ||
       (kind === 'story' && !storyMap.has(id)) ||
-      (kind === 'map' && !mapLayerMap.has(id));
+      (kind === 'map' && !mapLayerMap.has(id)) ||
+      (kind === 'note' && !noteMap.has(id));
 
     const Icon =
       kind === 'person'
@@ -105,7 +117,9 @@ export function MentionText({
               ? ImageIcon
               : kind === 'story'
                 ? BookOpen
-                : MapIcon;
+                : kind === 'note'
+                  ? FileText
+                  : MapIcon;
 
     return (
       <button
@@ -344,7 +358,7 @@ export function MentionText({
       );
     }
     return out;
-  }, [text, markdown, personMap, placeMap, eventMap, mediaMap, storyMap, mapLayerMap, dossierKeys, onOpenDossier]);
+  }, [text, markdown, personMap, placeMap, eventMap, mediaMap, storyMap, mapLayerMap, noteMap, dossierKeys, onOpenDossier]);
 
   if (!markdown) {
     const segments = parseDossierText(text);

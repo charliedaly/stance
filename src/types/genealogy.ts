@@ -159,6 +159,19 @@ export interface HistoricMapLayer {
     se: [number, number];
     sw: [number, number];
   };
+  /** Optional original unwarped image URL (or compact data URL) so control points can be re-edited later */
+  sourceImageUrl?: string;
+  /** Optional saved ground control points for re-editing a georeferenced image */
+  gcpPoints?: Array<{
+    id: string;
+    label: string;
+    imgX: number | null;
+    imgY: number | null;
+    lat: number | null;
+    lon: number | null;
+  }>;
+  /** Optional saved transform mode used with gcpPoints */
+  gcpTransformMode?: 'affine' | 'tps';
 }
 
 export interface GrampsConnectionConfig {
@@ -195,6 +208,8 @@ export interface StoryStop {
   mapZoom?: number;
   /** Whether this stop displays the Map & Timeline or the Family Tree */
   viewMode?: 'map' | 'tree';
+  /** Optional explicit historic map overlay ID, or 'none' to show only the modern map */
+  historicMapId?: string;
 }
 
 export interface Story {
@@ -232,7 +247,7 @@ export interface WorkspacePrefs {
   tree?: TreeViewPrefs;
 }
 
-export type DossierEntityKind = 'person' | 'place' | 'event' | 'media' | 'story' | 'map';
+export type DossierEntityKind = 'person' | 'place' | 'event' | 'media' | 'story' | 'map' | 'note';
 
 export interface DossierTarget {
   kind: DossierEntityKind;

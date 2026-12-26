@@ -338,12 +338,18 @@ export function StoryView({
 
   const matchedHistoricMap = useMemo(() => {
     if (!showHistoricOverlay) return null;
+    const explicitId = activeStop?.historicMapId;
+    if (explicitId === 'none') return null;
+    if (explicitId) {
+      const explicitMap = historicMaps.find((m) => m.id === explicitId);
+      if (explicitMap) return explicitMap;
+    }
     const targetPoint =
       activePlace && activePlace.lat !== null && activePlace.lon !== null
         ? {lat: activePlace.lat, lon: activePlace.lon}
         : null;
     return selectBestHistoricMap(historicMaps, activeYear, targetPoint);
-  }, [showHistoricOverlay, historicMaps, activeYear, activePlace]);
+  }, [showHistoricOverlay, activeStop?.historicMapId, historicMaps, activeYear, activePlace]);
 
   // Keyboard arrows step through story chapters in Present mode
   useEffect(() => {
@@ -421,10 +427,15 @@ export function StoryView({
         attribution: matchedHistoricMap.attribution,
       }).addTo(map);
     } else {
+      const isLocalUrl =
+        matchedHistoricMap.imageUrl.startsWith('blob:') ||
+        matchedHistoricMap.imageUrl.startsWith('data:');
       historicRef.current = L.imageOverlay(
         matchedHistoricMap.imageUrl,
         latLngBounds,
-        {opacity: 0.65, interactive: false, crossOrigin: true}
+        isLocalUrl
+          ? {opacity: 0.65, interactive: false}
+          : {opacity: 0.65, interactive: false, crossOrigin: true}
       ).addTo(map);
     }
   }, [matchedHistoricMap]);
@@ -485,7 +496,13 @@ export function StoryView({
           className: 'chronoatlas-street-sign-tooltip',
         });
       }
-      marker.on('click', () => setStopIndex(idx));
+      marker.on('click', () => {
+        if (idx === safeStopIndex && onOpenDossier && activeDossierKeys.has(`place:${pl.id}`)) {
+          onOpenDossier({kind: 'place', id: pl.id});
+        } else {
+          setStopIndex(idx);
+        }
+      });
       marker.addTo(group);
     });
 
@@ -540,6 +557,11 @@ export function StoryView({
         offset: [0, 12],
         className: 'chronoatlas-street-sign-tooltip',
       });
+      secMarker.on('click', () => {
+        if (onOpenDossier && activeDossierKeys.has(`place:${secPlace.id}`)) {
+          onOpenDossier({kind: 'place', id: secPlace.id});
+        }
+      });
       secMarker.addTo(group);
     });
 
@@ -569,7 +591,7 @@ export function StoryView({
     } else if (pts.length > 0) {
       map.fitBounds(L.latLngBounds(pts), {padding: [48, 48], maxZoom: 14});
     }
-  }, [activeStory, safeStopIndex, activePlace, activeStop, placeMap, eventMap, stageView]);
+  }, [activeStory, safeStopIndex, activePlace, activeStop, placeMap, eventMap, stageView, onOpenDossier, activeDossierKeys]);
 
   const mutateStory = (updater: (story: Story) => Story) => {
     if (!activeStory) return;
@@ -790,9 +812,15 @@ export function StoryView({
             >
               <Layers className="w-3.5 h-3.5" />
               <span>
-                {showHistoricOverlay && matchedHistoricMap
-                  ? `${matchedHistoricMap.year} Map`
-                  : 'Historic map'}
+                {!showHistoricOverlay
+                  ? 'Historic map'
+                  : activeStop?.historicMapId === 'none'
+                    ? 'Map: None'
+                    : matchedHistoricMap
+                      ? activeStop?.historicMapId
+                        ? `${matchedHistoricMap.year} · ${matchedHistoricMap.title.slice(0, 18)}${matchedHistoricMap.title.length > 18 ? '…' : ''}`
+                        : `${matchedHistoricMap.year} Map`
+                      : 'Historic map'}
               </span>
             </button>
           )}
@@ -1096,6 +1124,7 @@ export function StoryView({
                         mediaList={grampsMedia}
                         stories={stories}
                         historicMaps={historicMaps}
+                        notesCatalog={notesCatalog || []}
                         dossierKeys={activeDossierKeys}
                         onOpenDossier={onOpenDossier}
                       />
@@ -1117,11 +1146,29 @@ export function StoryView({
                             />
                             <figcaption className="text-[11px] text-[#5C616B] flex items-center justify-between gap-2">
                               <span className="truncate">{m.title}</span>
-                              {m.rect && (
-                                <span className="font-mono-nums text-[10px] text-[#8A8F99] shrink-0">
-                                  Cropped
-                                </span>
-                              )}
+                              <span className="inline-flex items-center gap-2 shrink-0">
+                                {m.rect && (
+                                  <span className="font-mono-nums text-[10px] text-[#8A8F99]">
+                                    Cropped
+                                  </span>
+                                )}
+                                {onOpenDossier && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenDossier({kind: 'media', id: m.id})}
+                                    className={`inline-flex items-center gap-1 hover:underline cursor-pointer ${
+                                      activeDossierKeys.has(`media:${m.id}`)
+                                        ? 'text-[#7A5416] font-medium'
+                                        : 'text-[#5C616B]'
+                                    }`}
+                                  >
+                                    {activeDossierKeys.has(`media:${m.id}`) && (
+                                      <span className="w-1.5 h-1.5 rounded-full bg-[#B08D57]" />
+                                    )}
+                                    <span>Dossier</span>
+                                  </button>
+                                )}
+                              </span>
                             </figcaption>
                           </figure>
                         ))}
@@ -1608,6 +1655,31 @@ export function StoryView({
 
                   <div>
                     <label className="block text-[#5C616B] mb-1">
+                      Historic map overlay
+                    </label>
+                    <select
+                      value={activeStop.historicMapId || ''}
+                      onChange={(e) =>
+                        handleUpdateStop(safeStopIndex, {
+                          historicMapId: e.target.value || undefined,
+                        })
+                      }
+                      className="w-full h-8 px-2 border border-[#D8D4C9] rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]"
+                    >
+                      <option value="">Auto (match stop year)</option>
+                      <option value="none">None (modern map only)</option>
+                      {[...historicMaps]
+                        .sort((a, b) => a.year - b.year || a.title.localeCompare(b.title))
+                        .map((hm) => (
+                          <option key={hm.id} value={hm.id}>
+                            {hm.year} — {hm.title}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[#5C616B] mb-1">
                       People on timeline ({stopPeople.length})
                     </label>
                     {stopPeople.length > 0 && (
@@ -1738,6 +1810,7 @@ export function StoryView({
                       mediaList={grampsMedia}
                       stories={stories}
                       historicMaps={historicMaps}
+                      notesCatalog={notesCatalog || []}
                       dossierKeys={activeDossierKeys}
                       placeholder="Write what happened here for your cousin or reader…"
                       className="w-full px-3 py-2 border border-[#D8D4C9] rounded-md leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]"

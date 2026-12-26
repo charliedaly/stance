@@ -13,6 +13,7 @@ import type {
   UserRole,
 } from '../types/genealogy';
 import {EVENT_TYPE_META, formatEventDate, formatLifeYears} from '../utils/eventIcons';
+import {isUserArchiveNote} from '../utils/dossierMentions';
 import {downloadJsonFile} from '../services/grampsClient';
 import {GrampsMediaImage} from './GrampsMediaImage';
 import {WikipediaHistoryImporter} from './WikipediaHistoryImporter';
@@ -47,7 +48,7 @@ interface ArchiveViewProps {
   onOpenDossier?: (target: DossierTarget) => void;
 }
 
-type LedgerSection = 'people' | 'events' | 'places' | 'media' | 'maps' | 'history';
+type LedgerSection = 'people' | 'events' | 'places' | 'notes' | 'media' | 'maps' | 'history';
 type MediaFilter = 'all' | 'photos' | 'documents' | 'unlinked';
 
 function isDocumentLike(m: MediaAttachment): boolean {
@@ -151,6 +152,23 @@ export function ArchiveView({
   }, [historicMaps, q]);
 
   const mediaCatalog = dataset.grampsMedia || [];
+  const archiveNotes = useMemo(
+    () => (dataset.notesCatalog || []).filter((n) => isUserArchiveNote(n)),
+    [dataset.notesCatalog]
+  );
+
+  const filteredNotes = useMemo(() => {
+    const sorted = [...archiveNotes].sort((a, b) =>
+      (a.grampsId || a.type || a.id).localeCompare(b.grampsId || b.type || b.id)
+    );
+    if (!q) return sorted;
+    return sorted.filter(
+      (n) =>
+        (n.grampsId || '').toLowerCase().includes(q) ||
+        (n.type || '').toLowerCase().includes(q) ||
+        (n.text || '').toLowerCase().includes(q)
+    );
+  }, [archiveNotes, q]);
 
   const mediaLinkStats = useMemo(() => {
     const stats = new Map<string, {events: number; people: number; stories: number}>();
@@ -213,6 +231,7 @@ export function ArchiveView({
               <span className="font-mono-nums">{dataset.people.length}</span> people ·{' '}
               <span className="font-mono-nums">{dataset.events.length}</span> events ·{' '}
               <span className="font-mono-nums">{dataset.places.length}</span> places ·{' '}
+              <span className="font-mono-nums">{archiveNotes.length}</span> notes ·{' '}
               <span className="font-mono-nums">{mediaCatalog.length}</span> media ·{' '}
               <span className="font-mono-nums">{historicMaps.length}</span> historic maps
             </p>
@@ -276,6 +295,7 @@ export function ArchiveView({
                 {id: 'people', label: `People (${dataset.people.length})`},
                 {id: 'events', label: `Events (${dataset.events.length})`},
                 {id: 'places', label: `Places (${dataset.places.length})`},
+                {id: 'notes', label: `Notes (${archiveNotes.length})`},
                 {id: 'media', label: `Media (${mediaCatalog.length})`},
                 {id: 'maps', label: `Maps (${historicMaps.length})`},
                 {
@@ -726,6 +746,84 @@ export function ArchiveView({
                   })}
                 </tbody>
               </table>
+            )}
+
+            {section === 'notes' && (
+              archiveNotes.length === 0 ? (
+                <div className="p-10 text-center space-y-2">
+                  <p className="font-display text-lg text-[#1B1E23]">
+                    No notes loaded yet
+                  </p>
+                  <p className="text-xs text-[#5C616B] max-w-md mx-auto">
+                    Connect to Gramps Web to browse archive notes, link them in dossiers and stories, and add dossier commentary to any note.
+                  </p>
+                </div>
+              ) : filteredNotes.length === 0 ? (
+                <div className="p-8 text-center text-xs text-[#5C616B]">
+                  No notes match your search filter.
+                </div>
+              ) : (
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-[#FAF9F5] border-b border-[#E4E1D9] text-xs text-[#5C616B] font-medium">
+                    <tr>
+                      <th className="py-2.5 px-4">ID</th>
+                      <th className="py-2.5 px-4">Type</th>
+                      <th className="py-2.5 px-4">Note excerpt</th>
+                      <th className="py-2.5 px-4 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EFECE5]">
+                    {filteredNotes.map((n) => {
+                      const hasDossier = dossierKeys?.has(`note:${n.id}`) ?? false;
+                      const preview = (n.text || '').replace(/\s+/g, ' ').trim();
+                      return (
+                        <tr key={n.id} className="hover:bg-[#FAF9F5]">
+                          <td className="py-2.5 px-4 font-mono-nums text-xs text-[#8A8F99] whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1.5">
+                              {hasDossier && (
+                                <span
+                                  className="w-1.5 h-1.5 rounded-full bg-[#B08D57] shrink-0"
+                                  title="Has archival dossier"
+                                />
+                              )}
+                              <span>{n.grampsId || n.id.slice(0, 8)}</span>
+                              {n.private && (
+                                <span title="Private note">
+                                  <Lock className="w-3 h-3 text-[#8A601E]" />
+                                </span>
+                              )}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4 text-xs font-medium text-[#1E3A5F] whitespace-nowrap">
+                            {n.type || 'General'}
+                          </td>
+                          <td className="py-2.5 px-4 text-xs text-[#2A2D34] max-w-xl">
+                            <div className="line-clamp-2 leading-snug">
+                              {preview || <span className="text-[#8A8F99]">Empty note</span>}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                            {onOpenDossier && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenDossier({kind: 'note', id: n.id})}
+                                className={`h-7 px-2.5 rounded border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer ${
+                                  hasDossier
+                                    ? 'bg-[#FAF4E8] border-[#D4B982] text-[#7A5416] hover:bg-[#F3E7CE]'
+                                    : 'bg-white border-[#D8D4C9] text-[#5C616B] hover:text-[#1B1E23] hover:bg-[#FAF9F5]'
+                                }`}
+                              >
+                                <BookOpen className="w-3 h-3" />
+                                <span>Dossier</span>
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )
             )}
 
             {section === 'maps' && (

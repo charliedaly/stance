@@ -26,6 +26,8 @@ export interface GcpOutput {
   rectifiedDataUrl: string | null;
   pointCount: number;
   completeCount: number;
+  points: GroundControlPoint[];
+  transformMode: GcpTransformMode;
 }
 
 interface GcpGeoreferencerProps {
@@ -37,6 +39,12 @@ interface GcpGeoreferencerProps {
   onChangeOpacity: (next: number) => void;
   onJumpCity: (city: string, bounds: HistoricMapBounds) => void;
   onOutputChange: (output: GcpOutput) => void;
+  /** Optional saved points to reload when editing a previously georeferenced map */
+  initialPoints?: GroundControlPoint[];
+  /** Optional saved transform mode to reload when editing a previously georeferenced map */
+  initialTransformMode?: GcpTransformMode;
+  /** Change this key whenever opening a different saved map for editing */
+  editSessionKey?: string;
 }
 
 type PickTarget = 'image' | 'map';
@@ -67,11 +75,22 @@ export function GcpGeoreferencer({
   onChangeOpacity,
   onJumpCity,
   onOutputChange,
+  initialPoints,
+  initialTransformMode,
+  editSessionKey = '',
 }: GcpGeoreferencerProps) {
-  const [points, setPoints] = useState<GroundControlPoint[]>(() => [makePoint(1)]);
-  const [activeId, setActiveId] = useState<string>(() => '');
+  const [points, setPoints] = useState<GroundControlPoint[]>(() =>
+    initialPoints && initialPoints.length > 0
+      ? initialPoints.map((p) => ({...p}))
+      : [makePoint(1)]
+  );
+  const [activeId, setActiveId] = useState<string>(() =>
+    initialPoints && initialPoints.length > 0 ? initialPoints[0].id : ''
+  );
   const [pickTarget, setPickTarget] = useState<PickTarget>('image');
-  const [transformMode, setTransformMode] = useState<GcpTransformMode>('affine');
+  const [transformMode, setTransformMode] = useState<GcpTransformMode>(
+    () => initialTransformMode || 'affine'
+  );
   const [showOverlay, setShowOverlay] = useState(true);
   const [imgZoom, setImgZoom] = useState(1);
   const [loadedImg, setLoadedImg] = useState<HTMLImageElement | null>(null);
@@ -89,6 +108,7 @@ export function GcpGeoreferencer({
   const hasAutoFittedRef = useRef(false);
   const lastSizeRef = useRef<{w: number; h: number}>({w: 0, h: 0});
   const lastImageUrlRef = useRef<string>(imageUrl);
+  const lastEditKeyRef = useRef<string>(editSessionKey);
   const lastOutputSigRef = useRef<string>('');
 
   // Keep activeId always pointing at a valid point
@@ -101,20 +121,31 @@ export function GcpGeoreferencer({
   const stateRef = useRef({points, effectiveActiveId, pickTarget});
   stateRef.current = {points, effectiveActiveId, pickTarget};
 
-  // Reset control points and view state when a different image is loaded
+  // Reload saved control points when opening a saved map for editing, or reset when a new image is loaded
   useEffect(() => {
-    if (lastImageUrlRef.current !== imageUrl) {
-      lastImageUrlRef.current = imageUrl;
+    const editKeyChanged = lastEditKeyRef.current !== editSessionKey;
+    const imageChanged = lastImageUrlRef.current !== imageUrl;
+    if (!editKeyChanged && !imageChanged) return;
+
+    lastEditKeyRef.current = editSessionKey;
+    lastImageUrlRef.current = imageUrl;
+    if (editKeyChanged && initialPoints && initialPoints.length > 0) {
+      const cloned = initialPoints.map((p) => ({...p}));
+      setPoints(cloned);
+      setActiveId(cloned[0].id);
+      setTransformMode(initialTransformMode || 'affine');
+    } else if (imageChanged || editKeyChanged) {
       const fresh = makePoint(1);
       setPoints([fresh]);
       setActiveId(fresh.id);
-      setPickTarget('image');
-      setImgZoom(1);
-      setRectifiedDataUrl(null);
-      setWarpError(null);
-      hasAutoFittedRef.current = false;
+      if (initialTransformMode) setTransformMode(initialTransformMode);
     }
-  }, [imageUrl]);
+    setPickTarget('image');
+    setImgZoom(1);
+    setRectifiedDataUrl(null);
+    setWarpError(null);
+    hasAutoFittedRef.current = false;
+  }, [imageUrl, editSessionKey, initialPoints, initialTransformMode]);
 
   // Load HTMLImageElement safely for canvas warping
   useEffect(() => {
@@ -198,7 +229,13 @@ export function GcpGeoreferencer({
   }, [fit, loadedImg, loadError]);
 
   useEffect(() => {
-    const sig = `${fit ? `${fit.mode}:${fit.rmsMeters.toFixed(1)}:${fit.bounds.north.toFixed(6)}:${fit.bounds.south.toFixed(6)}:${fit.bounds.west.toFixed(6)}:${fit.bounds.east.toFixed(6)}` : 'none'}|${rectifiedDataUrl ? rectifiedDataUrl.length : 0}|${points.length}|${completePoints.length}`;
+    const ptsSig = points
+      .map(
+        (p) =>
+          `${p.id}:${p.label}:${p.imgX ?? ''}:${p.imgY ?? ''}:${p.lat ?? ''}:${p.lon ?? ''}`
+      )
+      .join(';');
+    const sig = `${fit ? `${fit.mode}:${fit.rmsMeters.toFixed(1)}:${fit.bounds.north.toFixed(6)}:${fit.bounds.south.toFixed(6)}:${fit.bounds.west.toFixed(6)}:${fit.bounds.east.toFixed(6)}` : 'none'}|${rectifiedDataUrl ? rectifiedDataUrl.length : 0}|${transformMode}|${ptsSig}`;
     if (lastOutputSigRef.current === sig) return;
     lastOutputSigRef.current = sig;
     onOutputChange({
@@ -206,8 +243,10 @@ export function GcpGeoreferencer({
       rectifiedDataUrl,
       pointCount: points.length,
       completeCount: completePoints.length,
+      points: points.map((p) => ({...p})),
+      transformMode,
     });
-  }, [fit, rectifiedDataUrl, points.length, completePoints.length, onOutputChange]);
+  }, [fit, rectifiedDataUrl, points, completePoints.length, transformMode, onOutputChange]);
 
   // Helper to apply a pick and advance cleanly in a single React update batch
   const applyPickAndAdvance = (

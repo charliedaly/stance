@@ -2424,7 +2424,15 @@ export default function App() {
   }, []);
 
   const handlePublishHistoricMap = (layer: HistoricMapLayer) => {
-    setCustomMaps((prev) => [...prev, layer]);
+    setCustomMaps((prev) => {
+      const idx = prev.findIndex((m) => m.id === layer.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = layer;
+        return next;
+      }
+      return [...prev, layer];
+    });
   };
 
   const handleDeleteHistoricMap = (id: string) => {
@@ -3466,6 +3474,7 @@ export default function App() {
         role={role}
         grampsSession={grampsSession}
         grampsMedia={dataset.grampsMedia || []}
+        notesCatalog={dataset.notesCatalog || []}
         onNavigate={handleNavigateDossier}
         onBack={() =>
           setDossierStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : []))

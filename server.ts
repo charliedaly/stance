@@ -13,10 +13,13 @@ const isProd = process.env.NODE_ENV === 'production';
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {headers: {'User-Agent': 'aistudio-build'}},
+  httpOptions: {
+    headers: {'User-Agent': 'aistudio-build'},
+    timeout: 35000,
+  },
 });
 
-const ALLOWED_ENTITY_KINDS = new Set(['event', 'person', 'place', 'media', 'story', 'map']);
+const ALLOWED_ENTITY_KINDS = new Set(['event', 'person', 'place', 'media', 'story', 'map', 'note']);
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_TEXT_FIELD = 6000;
 const MAX_NOTES_COUNT = 20;
@@ -209,7 +212,7 @@ async function startServer() {
           : promptText;
 
       const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
+        model: 'gemini-3.5-flash-lite',
         system_instruction: SYSTEM_INSTRUCTION,
         input: interactionInput,
         store: false,
@@ -219,7 +222,7 @@ async function startServer() {
           schema: RESPONSE_SCHEMA,
         },
         generation_config: {
-          thinking_level: 'low',
+          thinking_level: 'minimal',
         },
       });
 
@@ -240,10 +243,19 @@ async function startServer() {
       }
 
       const summary = clampStr(parsed.summary, 240);
-      const draftBody = typeof parsed.body === 'string' ? parsed.body.trim().slice(0, 12000) : '';
-      if (!draftBody) {
+      const rawDraftBody =
+        typeof parsed.body === 'string' ? parsed.body.trim().slice(0, 12000) : '';
+      if (!rawDraftBody) {
         return res.status(502).json({error: 'Drafting returned an empty dossier body.'});
       }
+
+      // Unwrap any [[kind:id|label]] mention whose kind:id wasn't in the provided references
+      const allowedRefKeys = new Set(refs.map((r) => `${r.kind}:${r.id}`));
+      const draftBody = rawDraftBody.replace(
+        /\[\[(person|place|event|media|story|map|note):([^\]|]+)\|([^\]]+)\]\]/g,
+        (full, kind: string, id: string, label: string) =>
+          allowedRefKeys.has(`${kind}:${id.trim()}`) ? full : label
+      );
 
       return res.json({summary, body: draftBody});
     } catch (err: unknown) {
@@ -263,6 +275,11 @@ async function startServer() {
         return res.status(429).json({
           error:
             'Rate limit or quota reached. Wait a moment and retry, or check your billing tier in Settings → Secrets.',
+        });
+      }
+      if (rawMsg.includes('TimeoutError') || rawMsg.toLowerCase().includes('timed out')) {
+        return res.status(504).json({
+          error: 'Drafting timed out. Please retry.',
         });
       }
 
